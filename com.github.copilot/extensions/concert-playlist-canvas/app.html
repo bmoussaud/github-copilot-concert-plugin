@@ -132,13 +132,14 @@
     <div class="brand">
       <span class="brand-mark" aria-hidden="true">♫</span>
       <div><strong>Setlist → Playlist</strong><span class="brand-subtitle">Prepare for the concert, keep the surprise</span></div>
-      <span class="privacy-tag">LOCAL · SPOILER-FREE</span>
+      <span class="privacy-tag" id="privacy-tag">LOCAL · SPOILER-FREE</span>
+      <button type="button" id="sign-out" hidden>Sign out</button>
     </div>
   </header>
   <main>
     <div class="notice" role="note">
-      <strong>Your Spotify data stays in this local interface.</strong>
-      Track titles and setlist details stay in this local interface and are never sent to Copilot.
+      <strong id="privacy-title">Your Spotify data stays in this local interface.</strong>
+      <span id="privacy-detail">Track titles and setlist details stay in this local interface and are never sent to Copilot.</span>
     </div>
     <h1 tabindex="-1">Waiting for <span id="artist-heading">your artist</span></h1>
     <ol class="steps" aria-label="Steps">
@@ -221,7 +222,7 @@
 
   <script>
     const state = {
-      source: null, choices: new Map(), connected: false, saving: false,
+      host: "canvas", source: null, choices: new Map(), connected: false, saving: false,
       artists: [], selectedArtist: null, artistSearchVersion: 0, sourceVersion: 0,
       confirmedName: "", playlistName: null, mode: "aggregate", selectedShowKey: null,
     };
@@ -251,8 +252,48 @@
         headers: { ...(options.body ? { "Content-Type": "application/json" } : {}), ...options.headers },
       });
       const body = await response.json().catch(() => ({}));
-      if (!response.ok) throw new Error(body.error ?? `HTTP error ${response.status}`);
+      if (!response.ok) {
+        const error = new Error(body.error ?? `HTTP error ${response.status}`);
+        error.status = response.status;
+        throw error;
+      }
       return body;
+    }
+
+    function returnToConnectIfSignedOut(error) {
+      if (state.host !== "web" || error?.status !== 401) return false;
+      state.connected = false;
+      $("#continue-to-selection").disabled = true;
+      void beginConnection();
+      return true;
+    }
+
+    async function initHost() {
+      try {
+        const status = await request("/api/status");
+        state.host = status.host === "web" ? "web" : "canvas";
+        state.connected = status.spotifyConnected;
+        if (state.host !== "web") return;
+        $("#privacy-tag").textContent = "SPOILER-FREE";
+        $("#privacy-title").textContent = "Your Spotify data stays in your browser session.";
+        $("#privacy-detail").textContent = "Track titles and setlist details are never logged by this app.";
+        $("#sign-out").hidden = !state.connected;
+        if (!state.connected) await beginConnection();
+      } catch (error) {
+        showError($("#source-result"), error);
+      }
+    }
+
+    async function signOut() {
+      try {
+        await request("/auth/logout", { method: "POST", body: "{}" });
+      } catch (error) {
+        showError($("#connect-status"), error);
+      }
+      state.connected = false;
+      $("#sign-out").hidden = true;
+      $("#continue-to-selection").disabled = true;
+      await beginConnection();
     }
 
     function showError(element, error) {
@@ -369,18 +410,27 @@
         const status = await request("/api/status");
         state.connected = status.spotifyConnected;
         if (!status.spotifyConfigured) {
-          $("#connect-status").textContent = "Spotify Client ID is unavailable in this session. Restart Copilot after setting SPOTIFY_CLIENT_ID.";
+          $("#connect-status").textContent = state.host === "web"
+            ? "Spotify sign-in is not configured on this server."
+            : "Spotify Client ID is unavailable in this session. Restart Copilot after setting SPOTIFY_CLIENT_ID.";
           return;
         }
         if (state.connected) {
           $("#connect-status").textContent = "Spotify is connected for this session.";
           $("#continue-to-selection").disabled = false;
+          if (state.host === "web") $("#sign-out").hidden = false;
           return;
         }
         const { authorizationUrl } = await request("/api/spotify/auth/start", { method: "POST", body: "{}" });
         const link = $("#connect-link");
         link.href = authorizationUrl;
         link.hidden = false;
+        if (state.host === "web") {
+          link.target = "_self";
+          link.removeAttribute("rel");
+          $("#connect-status").textContent = "Sign in with your Spotify account to search setlists and save playlists.";
+          return;
+        }
         $("#connect-status").textContent = "Open Spotify, authorize access, then return here.";
         pollSpotifyConnection();
       } catch (error) {
@@ -888,7 +938,7 @@
         $("#artist-heading").textContent = result.artist;
         renderSource(result, requestCriteria);
       } catch (error) {
-        if (version === state.sourceVersion) showError($("#source-result"), error);
+        if (version === state.sourceVersion && !returnToConnectIfSignedOut(error)) showError($("#source-result"), error);
       } finally {
         if (version === state.sourceVersion) updateSourceButton();
       }
@@ -968,7 +1018,7 @@
           ? `Showing the first ${result.artists.length} of ${result.total} results. Refine your search if needed.`
           : `${result.artists.length} artist(s) found. Choose one.`;
       } catch (error) {
-        if (version === state.artistSearchVersion) showError(status, error);
+        if (version === state.artistSearchVersion && !returnToConnectIfSignedOut(error)) showError(status, error);
       }
     }
 
@@ -1026,10 +1076,12 @@
       renderConfirmation();
     });
     $("#restart-preparation").addEventListener("click", restartPreparation);
+    $("#sign-out").addEventListener("click", () => { void signOut(); });
     $("#save-playlist").addEventListener("click", savePlaylist);
     document.querySelectorAll("[data-back]").forEach((button) => {
       button.addEventListener("click", () => showStep(button.dataset.back));
     });
   </script>
+  <script>void initHost();</script>
 </body>
 </html>

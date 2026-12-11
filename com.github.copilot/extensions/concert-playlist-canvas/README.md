@@ -87,5 +87,11 @@ de réessayer.
 `prototypes/anti-spoiler-flow.html` reste la maquette statique de présentation;
 le Canvas de l'extension utilise l'interface fonctionnelle `app.html`.
 
+Les routes de l'API, la validation et le client Spotify sont dans
+`concert-core.mjs`, partagé avec l'application web autonome (`web/server.mjs`,
+voir le README racine). `extension.mjs` n'en est que l'hôte Copilot : un seul
+utilisateur local, rappel OAuth en boucle locale et aucune exigence de
+connexion Spotify avant la recherche setlist.fm.
+
 Les tests ciblés s'exécutent depuis la racine du dépôt avec Node.js :
-`node --test tests\concert-playlist.test.mjs`.
+`node --test "tests/*.test.mjs"`.

@@ -1,9 +1,38 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
+import { Readable } from "node:stream";
 import test from "node:test";
 import { runInNewContext } from "node:vm";
+import { createApi, createMemorySession } from "../com.github.copilot/extensions/concert-playlist-canvas/concert-core.mjs";
 import { rejectUntrustedRequest } from "../com.github.copilot/extensions/concert-playlist-canvas/http-security.mjs";
 import { loadSetlistSource, searchArtists } from "../com.github.copilot/extensions/concert-playlist-canvas/setlist.mjs";
+
+function apiRequest(method, body) {
+    const req = Readable.from(body === undefined ? [] : [Buffer.from(JSON.stringify(body))]);
+    req.method = method;
+    req.headers = {};
+    return req;
+}
+
+function apiResponse() {
+    return {
+        writeHead(status, headers) { this.status = status; this.headers = headers; },
+        end(text) { this.body = JSON.parse(text); },
+    };
+}
+
+function sessionWith(tokens) {
+    const session = createMemorySession();
+    session.setTokens(tokens);
+    return session;
+}
+
+function apiRoute(api, session = createMemorySession()) {
+    return (req, res, url) => {
+        const target = typeof res?.writeHead === "function" ? res : Object.assign(res ?? {}, apiResponse());
+        return api.route(apiRequest(req.method, req.body), target, url, session);
+    };
+}
 
 const artistMbid = "2b1c601f-4c4c-4654-959e-2d243a4d4eab";
 const now = new Date("2026-11-13T10:00:00Z");
@@ -253,39 +282,37 @@ test("invalid concert counts are rejected before contacting setlist.fm", async (
 });
 
 test("setlist endpoint forwards omitted and explicit counts without coercion", async () => {
-    const extension = await readFile(new URL("../com.github.copilot/extensions/concert-playlist-canvas/extension.mjs", import.meta.url), "utf8");
-    const start = extension.indexOf("async function routeApi(");
-    const end = extension.indexOf("\nasync function startCanvasServer(", start);
     const shows = Array.from({ length: 25 }, (_, i) => show(String(i), "29-10-2026", [`Song ${i}`]));
     const api = fakeApi([{ total: 25, itemsPerPage: 25, setlist: shows }]);
     const modes = [];
-    const context = {
-        process: { env: { SETLISTFM_API_KEY: "test-key" } },
-        readJson: async (req) => req.body,
-        loadSetlistSource: (options) => {
-            modes.push(options.mode);
-            return loadSetlistSource({ ...options, now, fetchImpl: api.fetchImpl });
+    const core = createApi({
+        config: { host: "canvas", setlistApiKey: "test-key" },
+        setlist: {
+            searchArtists,
+            loadSetlistSource: (options) => {
+                modes.push(options.mode);
+                return loadSetlistSource({ ...options, now, fetchImpl: api.fetchImpl });
+            },
         },
-        sendJson: (res, status, body) => { res.status = status; res.body = body; },
-    };
-    runInNewContext(`${extension.slice(start, end)}\nglobalThis.route = routeApi;`, context);
+    });
+    const context = { route: apiRoute(core) };
     const url = new URL("http://127.0.0.1/api/setlists");
     for (const [concertCount, expected] of [[undefined, 5], [1, 1], [25, 25]]) {
-        const response = {};
+        const response = apiResponse();
         await context.route({ method: "POST", body: { artistMbid, concertCount } }, response, url);
         assert.equal(response.status, 200);
         assert.equal(response.body.source.count, expected);
     }
-    const exactResponse = {};
+    const exactResponse = apiResponse();
     await context.route({ method: "POST", body: { artistMbid, concertCount: 1, mode: "exact" } }, exactResponse, url);
     assert.equal(exactResponse.body.source.exactSetlists.length, 1);
     assert.equal("songs" in exactResponse.body.source.shows[0], false);
     assert.deepEqual(modes, ["aggregate", "aggregate", "aggregate", "exact"]);
     const calls = api.calls.length;
     for (const concertCount of ["5", null, 0, 26, 1.5]) {
-        await assert.rejects(() => context.route({ method: "POST", body: { artistMbid, concertCount } }, {}, url), /whole number/);
+        await assert.rejects(() => context.route({ method: "POST", body: { artistMbid, concertCount } }, undefined, url), /whole number/);
     }
-    await assert.rejects(() => context.route({ method: "POST", body: { artistMbid, concertCount: 1, mode: "unexpected" } }, {}, url), /supported playlist mode/);
+    await assert.rejects(() => context.route({ method: "POST", body: { artistMbid, concertCount: 1, mode: "unexpected" } }, undefined, url), /supported playlist mode/);
     assert.equal(api.calls.length, calls);
 });
 
@@ -481,8 +508,8 @@ test("count UI validates, retains retry criteria and discards stale sources with
     get("#concert-count").value = "5";
     get("#concert-count").handlers.input();
     assert.equal(context.ref.source, null);
-    const extension = await readFile(new URL("../com.github.copilot/extensions/concert-playlist-canvas/extension.mjs", import.meta.url), "utf8");
-    assert.match(extension, /concertCount: body\.concertCount/);
+    const core = await readFile(new URL("../com.github.copilot/extensions/concert-playlist-canvas/concert-core.mjs", import.meta.url), "utf8");
+    assert.match(core, /concertCount: body\.concertCount/);
 });
 
 test("cover artists survive deduplication and conflicting or missing artists remain unknown", async () => {
@@ -1101,42 +1128,32 @@ test("cover searches use the original artist or title alone, including article r
 });
 
 test("Spotify search endpoint omits the artist filter for title-only searches", async () => {
-    const extension = await readFile(new URL("../com.github.copilot/extensions/concert-playlist-canvas/extension.mjs", import.meta.url), "utf8");
-    const start = extension.indexOf("async function routeApi(");
-    const end = extension.indexOf("\nasync function startCanvasServer(", start);
     const queries = [];
-    const context = {
-        URLSearchParams,
-        readJson: async (req) => req.body,
-        spotifyFetch: async (path) => {
-            queries.push(new URL(path, "https://api.spotify.com").searchParams.get("q"));
-            return { tracks: { items: [] } };
+    const core = createApi({
+        config: { host: "canvas" },
+        fetchImpl: async (url) => {
+            queries.push(new URL(url).searchParams.get("q"));
+            return { ok: true, status: 200, json: async () => ({ tracks: { items: [] } }) };
         },
-        sendJson: (res, status, body) => { res.status = status; res.body = body; },
-    };
-    runInNewContext(`${extension.slice(start, end)}\nglobalThis.route = routeApi;`, context);
+    });
+    const context = { route: apiRoute(core, sessionWith({ accessToken: "a", refreshToken: "r", expiresAt: Date.now() + 3_600_000 })) };
     const url = new URL("http://127.0.0.1/api/spotify/search");
-    const response = {};
+    const response = apiResponse();
     await context.route({ method: "POST", body: { title: "Example", artist: "" } }, response, url);
     await context.route({ method: "POST", body: { title: "Example", artist: "Original Artist" } }, response, url);
     assert.deepEqual(queries, ["track:Example", "track:Example artist:Original Artist"]);
 });
 
 test("playlist API only creates private playlists and refuses existing targets without Spotify calls", async () => {
-    const extension = await readFile(new URL("../com.github.copilot/extensions/concert-playlist-canvas/extension.mjs", import.meta.url), "utf8");
-    const start = extension.indexOf("async function routeApi(");
-    const end = extension.indexOf("\nasync function startCanvasServer(", start);
     const calls = [];
-    const context = {
-        readJson: async (req) => req.body,
-        spotifyFetch: async (path, options) => {
-            calls.push({ path, method: options.method, body: JSON.parse(options.body) });
-            return { id: "created" };
+    const core = createApi({
+        config: { host: "canvas" },
+        fetchImpl: async (url, options) => {
+            calls.push({ path: url.replace("https://api.spotify.com/v1", ""), method: options.method, body: JSON.parse(options.body) });
+            return { ok: true, status: 201, json: async () => ({ id: "created" }) };
         },
-        sendJson: (res, status, body) => { res.status = status; res.body = body; },
-        errorMessage: (error) => error.message,
-    };
-    runInNewContext(`${extension.slice(start, end)}\nglobalThis.route = routeApi;`, context);
+    });
+    const context = { route: apiRoute(core, sessionWith({ accessToken: "a", refreshToken: "r", expiresAt: Date.now() + 3_600_000 })) };
     const url = new URL("http://127.0.0.1/api/spotify/playlist");
     const tracks = Array.from({ length: 101 }, () => "spotify:track:0123456789012345678901");
     const body = { name: "Waiting for Example 20261231", tracks };
@@ -1506,19 +1523,10 @@ test("a Spotify save locks restart and date until the request finishes", async (
 });
 
 test("concurrent Spotify requests share a token refresh and ignore late 401s for an old token", async () => {
-    const extension = await readFile(new URL("../com.github.copilot/extensions/concert-playlist-canvas/extension.mjs", import.meta.url), "utf8");
-    const start = extension.indexOf("async function refreshSpotifyToken()");
-    const end = extension.indexOf("\nasync function routeApi(", start);
-    assert.ok(start >= 0 && end > start);
     function contextFor(expiresAt, fetch) {
-        const context = { fetch, URLSearchParams, AbortSignal };
-        runInNewContext(`
-          let spotifyTokens = { accessToken: "old", refreshToken: "refresh", clientId: "client", expiresAt: ${expiresAt} };
-          let spotifyRefreshPromise = null;
-          ${extension.slice(start, end)}
-          globalThis.requestSpotify = spotifyFetch;
-        `, context);
-        return context;
+        const session = sessionWith({ accessToken: "old", refreshToken: "refresh", expiresAt });
+        const core = createApi({ config: { host: "canvas", spotifyClientId: "client" }, fetchImpl: fetch });
+        return { requestSpotify: (path) => core.spotifyFetch(session, path) };
     }
     let refreshes = 0;
     const refreshed = { access_token: "new", refresh_token: "refresh", expires_in: 3600 };
@@ -1554,4 +1562,180 @@ test("concurrent Spotify requests share a token refresh and ignore late 401s for
     releaseLate();
     await secondRequest;
     assert.equal(refreshes, 1);
+});
+
+test("web mode gates setlist routes behind a Spotify session while the canvas does not", async () => {
+    let setlistCalls = 0;
+    const setlist = {
+        searchArtists: async () => { setlistCalls++; return { artists: [], total: 0 }; },
+        loadSetlistSource: async () => { setlistCalls++; return {}; },
+    };
+    const web = createApi({ config: { host: "web", requireSpotifyForSetlists: true, setlistApiKey: "k" }, setlist });
+    for (const path of ["/api/artists/search", "/api/setlists"]) {
+        const res = apiResponse();
+        await web.handle(apiRequest("POST", { name: "Example" }), res, new URL(`http://x${path}`), createMemorySession());
+        assert.equal(res.status, 401);
+        assert.equal(res.body.error, "Connect your Spotify account first.");
+    }
+    assert.equal(setlistCalls, 0);
+    const signedIn = sessionWith({ accessToken: "a", refreshToken: "r", expiresAt: Date.now() + 3_600_000 });
+    const allowed = apiResponse();
+    await web.handle(apiRequest("POST", { name: "Example" }), allowed, new URL("http://x/api/artists/search"), signedIn);
+    assert.equal(allowed.status, 200);
+    const canvas = createApi({ config: { host: "canvas", requireSpotifyForSetlists: false, setlistApiKey: "k" }, setlist });
+    const res = apiResponse();
+    await canvas.handle(apiRequest("POST", { name: "Example" }), res, new URL("http://x/api/artists/search"), createMemorySession());
+    assert.equal(res.status, 200);
+    assert.equal(setlistCalls, 2);
+    const start = apiResponse();
+    await web.handle(apiRequest("POST", {}), start, new URL("http://x/api/spotify/auth/start"), createMemorySession());
+    assert.deepEqual(start.body, { authorizationUrl: "/auth/login" });
+});
+
+test("expired refresh clears the session, 403 means not allowlisted, and sessions never share tokens", async () => {
+    const seen = [];
+    const core = createApi({
+        config: { host: "web", spotifyClientId: "configured-client" },
+        fetchImpl: async (url, options) => {
+            if (url.startsWith("https://accounts.spotify.com/")) {
+                seen.push(String(options.body));
+                return { ok: false, status: 400, json: async () => ({ error: "invalid_grant" }) };
+            }
+            seen.push(options.headers.Authorization);
+            return options.headers.Authorization === "Bearer forbidden"
+                ? { ok: false, status: 403 }
+                : { ok: true, status: 200, json: async () => ({}) };
+        },
+    });
+    const expired = sessionWith({ accessToken: "old", refreshToken: "dead", expiresAt: 0 });
+    await assert.rejects(() => core.spotifyFetch(expired, "/me"), (error) => error.status === 401 && /expired\. Reconnect/.test(error.message));
+    assert.equal(expired.getTokens(), null);
+    assert.match(seen[0], /client_id=configured-client/);
+    await assert.rejects(
+        () => core.spotifyFetch(sessionWith({ accessToken: "forbidden", refreshToken: "r", expiresAt: Date.now() + 3_600_000 }), "/me"),
+        /not authorized for this app\. Ask the app owner to add it\./,
+    );
+    const first = sessionWith({ accessToken: "first", refreshToken: "r1", expiresAt: Date.now() + 3_600_000 });
+    const second = createMemorySession();
+    const status = apiResponse();
+    await core.route(apiRequest("GET"), status, new URL("http://x/api/status"), second);
+    assert.equal(status.body.spotifyConnected, false);
+    await assert.rejects(() => core.spotifyFetch(second, "/me"), /Connect your Spotify account first/);
+    await core.spotifyFetch(first, "/me");
+    assert.equal(seen.at(-1), "Bearer first");
+});
+
+test("the Copilot extension delegates to the shared core without the web gate", async () => {
+    const extension = await readFile(new URL("../com.github.copilot/extensions/concert-playlist-canvas/extension.mjs", import.meta.url), "utf8");
+    assert.match(extension, /import \{[^}]*createApi[^}]*\} from "\.\/concert-core\.mjs"/);
+    assert.match(extension, /requireSpotifyForSetlists: false/);
+    assert.match(extension, /http:\/\/127\.0\.0\.1:43821\/callback/);
+});
+
+test("web UI starts at Connect, signs in in the same tab and returns to Connect on 401", async () => {
+    const html = await readFile(new URL("../com.github.copilot/extensions/concert-playlist-canvas/app.html", import.meta.url), "utf8");
+    const script = html.match(/<script>([\s\S]*?)<\/script>/)[1];
+    function element() {
+        return {
+            value: "", hidden: false, textContent: "", disabled: false, attributes: {}, handlers: {}, children: [],
+            addEventListener(name, fn) { this.handlers[name] = fn; }, focus() {},
+            append(...items) { this.children.push(...items); }, replaceChildren(...items) { this.children = items; },
+            setAttribute(name, value) { this.attributes[name] = value; }, removeAttribute(name) { delete this.attributes[name]; },
+        };
+    }
+    const elements = new Map();
+    const get = (selector) => {
+        if (!elements.has(selector)) elements.set(selector, element());
+        return elements.get(selector);
+    };
+    const sections = ["source", "connect"].map((step) => ({ ...element(), dataset: { step } }));
+    const responses = {
+        "/api/status": { ok: true, status: 200, json: async () => ({ host: "web", spotifyConfigured: true, spotifyConnected: false }) },
+        "/api/spotify/auth/start": { ok: true, status: 200, json: async () => ({ authorizationUrl: "/auth/login" }) },
+        "/api/artists/search": { ok: false, status: 401, json: async () => ({ error: "Connect your Spotify account first." }) },
+    };
+    const context = {
+        document: { querySelectorAll: (selector) => selector === "[data-step]" ? sections : [], querySelector: get, createElement: element },
+        fetch: async (url) => responses[url],
+    };
+    runInNewContext(`${script}\nglobalThis.init = initHost; globalThis.find = findArtists; globalThis.ref = state;`, context);
+    await context.init();
+    assert.equal(context.ref.host, "web");
+    assert.equal(sections.find((section) => section.dataset.step === "connect").hidden, false);
+    assert.equal(get("#connect-link").href, "/auth/login");
+    assert.equal(get("#connect-link").target, "_self");
+    assert.match(get("#privacy-detail").textContent, /never logged by this app/);
+    assert.doesNotMatch(get("#privacy-detail").textContent, /Copilot/);
+    sections.forEach((section) => { section.hidden = section.dataset.step !== "source"; });
+    get("#artist-name").value = "Example";
+    await context.find();
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(sections.find((section) => section.dataset.step === "connect").hidden, false);
+    assert.equal(get("#artist-name").value, "Example");
+    assert.equal(get("#artist-search-status").textContent, "Searching for artists…");
+});
+
+test("a transient Spotify refresh failure keeps the session and asks to retry", async () => {
+    let status = 503;
+    const core = createApi({
+        config: { host: "web", spotifyClientId: "client" },
+        fetchImpl: async (url) => url.startsWith("https://accounts.spotify.com/")
+            ? { ok: false, status, headers: new Headers({ "Retry-After": "30" }), json: async () => ({}) }
+            : { ok: true, status: 200, json: async () => ({}) },
+    });
+    const session = sessionWith({ accessToken: "old", refreshToken: "live", expiresAt: 0 });
+    await assert.rejects(() => core.spotifyFetch(session, "/me"), (error) => error.status === 503 && error.retryAfter === 30 && !error.reconnect);
+    assert.equal(session.getTokens().refreshToken, "live");
+    status = 429;
+    await assert.rejects(() => core.spotifyFetch(session, "/me"), (error) => error.status === 503);
+    assert.notEqual(session.getTokens(), null);
+    status = 401;
+    await assert.rejects(() => core.spotifyFetch(session, "/me"), (error) => error.status === 401 && error.reconnect);
+    assert.equal(session.getTokens(), null);
+});
+
+test("canvas UI keeps its Copilot wording, hides Sign out and connects in a new tab", async () => {
+    const html = await readFile(new URL("../com.github.copilot/extensions/concert-playlist-canvas/app.html", import.meta.url), "utf8");
+    assert.match(html, /id="privacy-tag">LOCAL · SPOILER-FREE</);
+    assert.match(html, /<button type="button" id="sign-out" hidden>/);
+    assert.match(html, /never sent to Copilot/);
+    const script = html.match(/<script>([\s\S]*?)<\/script>/)[1];
+    function element() {
+        return {
+            value: "", hidden: false, textContent: "", disabled: false, attributes: {}, handlers: {}, children: [],
+            addEventListener(name, fn) { this.handlers[name] = fn; }, focus() {},
+            append(...items) { this.children.push(...items); }, replaceChildren(...items) { this.children = items; },
+            setAttribute(name, value) { this.attributes[name] = value; }, removeAttribute(name) { delete this.attributes[name]; },
+        };
+    }
+    const elements = new Map();
+    const get = (selector) => {
+        if (!elements.has(selector)) elements.set(selector, element());
+        return elements.get(selector);
+    };
+    get("#sign-out").hidden = true;
+    const sections = ["source", "connect"].map((step) => ({ ...element(), dataset: { step }, hidden: step !== "source" }));
+    const responses = {
+        "/api/status": { ok: true, status: 200, json: async () => ({ host: "canvas", spotifyConfigured: true, spotifyConnected: false }) },
+        "/api/spotify/auth/start": { ok: true, status: 200, json: async () => ({ authorizationUrl: "https://accounts.spotify.com/authorize?x=1" }) },
+    };
+    let polls = 0;
+    const context = {
+        document: { querySelectorAll: (selector) => selector === "[data-step]" ? sections : [], querySelector: get, createElement: element },
+        fetch: async (url) => responses[url],
+        setTimeout: () => { polls++; },
+    };
+    runInNewContext(`${script}\nglobalThis.init = initHost; globalThis.connect = beginConnection; globalThis.ref = state;`, context);
+    await context.init();
+    assert.equal(context.ref.host, "canvas");
+    assert.equal(sections.find((section) => section.dataset.step === "source").hidden, false);
+    assert.equal(sections.find((section) => section.dataset.step === "connect").hidden, true);
+    assert.equal(get("#privacy-tag").textContent, "");
+    assert.equal(get("#sign-out").hidden, true);
+    await context.connect();
+    assert.equal(get("#connect-link").href, "https://accounts.spotify.com/authorize?x=1");
+    assert.notEqual(get("#connect-link").target, "_self");
+    assert.equal(get("#connect-status").textContent, "Open Spotify, authorize access, then return here.");
+    assert.equal(get("#sign-out").hidden, true);
+    assert.equal(polls, 1);
 });
