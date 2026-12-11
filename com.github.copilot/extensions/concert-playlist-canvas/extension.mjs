@@ -259,6 +259,7 @@ async function routeApi(req, res, url) {
             artistMbid: String(body.artistMbid ?? "").trim(),
             requestedArtist: String(body.artistName ?? "").trim(),
             concertCount: body.concertCount,
+            mode: body.mode ?? "aggregate",
             apiKey: process.env.SETLISTFM_API_KEY,
             allowOlder: body.allowOlder === true,
             acceptIncomplete: body.acceptIncomplete === true,
@@ -305,11 +306,13 @@ async function routeApi(req, res, url) {
     if (req.method === "POST" && url.pathname === "/api/spotify/playlist") {
         const body = await readJson(req);
         const name = String(body.name ?? "").trim();
+        const mode = body.mode ?? "aggregate";
         if (body.playlistId !== undefined && body.playlistId !== "") {
             throw new Error("Updating an existing playlist is not supported.");
         }
         const tracks = body.tracks;
         if (!name || name.length > 100) throw new Error("Invalid playlist name.");
+        if (mode !== "aggregate" && mode !== "exact") throw new Error("Invalid playlist mode.");
         if (!Array.isArray(tracks) || tracks.length < 1 || tracks.length > 1000) {
             throw new Error("The playlist must contain between 1 and 1,000 tracks.");
         }
@@ -323,7 +326,9 @@ async function routeApi(req, res, url) {
                     method: "POST",
                     body: JSON.stringify({
                         name,
-                        description: "Spoiler-free concert preparation — setlist sorted by album.",
+                        description: mode === "exact"
+                            ? "Concert setlist in performance order."
+                            : "Spoiler-free concert preparation — setlist sorted by album.",
                         public: false,
                         collaborative: false,
                     }),
