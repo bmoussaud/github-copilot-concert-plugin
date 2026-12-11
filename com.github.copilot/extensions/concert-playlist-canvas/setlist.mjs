@@ -37,16 +37,22 @@ function parseEventDate(value) {
     return date;
 }
 
-function getSongs(setlist) {
+function getSongEntries(setlist, setlistKey = "") {
     const result = [];
     const sets = setlist.sets?.set ?? setlist.set ?? [];
-    for (const set of Array.isArray(sets) ? sets : [sets]) {
+    const orderedSets = Array.isArray(sets) ? sets : [sets];
+    for (const [setIndex, set] of orderedSets.entries()) {
         const songs = set?.song ?? [];
-        for (const song of Array.isArray(songs) ? songs : [songs]) {
+        const orderedSongs = Array.isArray(songs) ? songs : [songs];
+        for (const [songIndex, song] of orderedSongs.entries()) {
             if (!song?.name || song.tape === true) continue;
             const artist = String(setlist.artist?.name ?? "").trim();
             const originalArtist = typeof song.cover?.name === "string" ? song.cover.name.trim() : "";
             result.push({
+                id: JSON.stringify([setlistKey, setIndex, songIndex]),
+                setIndex,
+                songIndex,
+                encore: set?.encore ?? 0,
                 title: String(song.name).trim(),
                 artist,
                 cover: Boolean(song.cover) || /\bcover\b/i.test(String(song.info ?? "")),
@@ -57,20 +63,34 @@ function getSongs(setlist) {
     return result;
 }
 
+function getSongs(setlist) {
+    return getSongEntries(setlist).map(({ id, setIndex, songIndex, encore, ...song }) => song);
+}
+
 function normalize(value) {
     return value.normalize("NFKD").replace(/\p{Diacritic}/gu, "").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim();
 }
 
-function summarizeShow(setlist) {
+function setlistIdentity(setlist) {
+    const id = setlist.id || `${setlist.eventDate}|${setlist.venue?.id ?? setlist.venue?.name ?? ""}`;
+    const versionId = String(setlist.versionId ?? "");
+    const normalizedId = String(id);
+    return { id: normalizedId, versionId, key: JSON.stringify([normalizedId, versionId]) };
+}
+
+function summarizeShow(setlist, exact = false) {
     const city = setlist.venue?.city;
     const place = [setlist.venue?.name, city?.name, city?.country?.name].filter(Boolean).join(", ");
     const url = typeof setlist.url === "string" && URL.canParse(setlist.url) ? new URL(setlist.url) : null;
     const trustedUrl = url?.protocol === "https:"
         && (url.hostname === "www.setlist.fm" || url.hostname === "setlist.fm")
         && !url.port && !url.username && !url.password && url.pathname.startsWith("/setlist/");
+    const { id, versionId, key } = setlistIdentity(setlist);
     return {
+        ...(exact ? { id: String(id), versionId, key } : {}),
         date: setlist.eventDate,
         venue: place || "Venue not specified",
+        location: place,
         entries: getSongs(setlist).length,
         url: trustedUrl ? url.href : null,
     };
@@ -90,6 +110,7 @@ export async function loadSetlistSource({
     concertCount = 5,
     allowOlder = false,
     acceptIncomplete = false,
+    mode = "aggregate",
     fetchImpl = fetch,
     now = new Date(),
 }) {
@@ -97,6 +118,9 @@ export async function loadSetlistSource({
     if (!ARTIST_MBID.test(artistMbid)) throw new Error("Invalid MusicBrainz MBID.");
     if (!Number.isInteger(concertCount) || concertCount < 1 || concertCount > 25) {
         throw new Error("Choose a whole number of concerts between 1 and 25.");
+    }
+    if (mode !== "aggregate" && mode !== "exact") {
+        throw new Error("Choose a supported playlist mode.");
     }
 
     const cutoff = annualCutoff(now);
@@ -130,16 +154,20 @@ export async function loadSetlistSource({
                 continue;
             }
             if (!getSongs(item).length) continue;
-            const id = item.id || `${item.eventDate}|${item.venue?.id ?? item.venue?.name ?? ""}`;
-            if (seen.has(id)) continue;
-            seen.add(id);
+            const identity = mode === "exact"
+                ? setlistIdentity(item).key
+                : item.id || `${item.eventDate}|${item.venue?.id ?? item.venue?.name ?? ""}`;
+            if (seen.has(identity)) continue;
+            seen.add(identity);
             candidates.push({ item, date });
             if (item.artist?.name) artist = item.artist.name;
         }
         candidates.sort((a, b) => b.date - a.date);
         const tour = candidates[0]?.item.tour?.name?.trim();
         const matches = tour ? candidates.filter(({ item }) => item.tour?.name?.trim() === tour) : [];
-        const enough = tour ? matches.length >= concertCount : candidates.length >= concertCount;
+        const enough = mode === "exact"
+            ? candidates.length >= concertCount
+            : tour ? matches.length >= concertCount : candidates.length >= concertCount;
         const total = Number(payload.total);
         const pageSize = Number(payload.itemsPerPage);
         const exhausted = !rawSetlists.length
@@ -156,46 +184,59 @@ export async function loadSetlistSource({
     const tour = candidates[0]?.item.tour?.name?.trim();
     const tourMatches = tour ? candidates.filter(({ item }) => item.tour?.name?.trim() === tour) : [];
     const useTour = tourMatches.length >= concertCount;
-    const selected = (useTour ? tourMatches : candidates).slice(0, concertCount).map(({ item }) => item);
+    const selected = (mode === "exact" ? candidates : useTour ? tourMatches : candidates)
+        .slice(0, concertCount)
+        .map(({ item }) => item);
     if (!selected.length && acceptIncomplete) {
         throw new Error("No concerts with usable songs were found.");
     }
-    const songsByKey = new Map();
-    const ambiguousCoverArtists = new Set();
-    for (const setlist of selected) {
-        for (const song of getSongs(setlist)) {
-            const key = `${normalize(song.title)}|${normalize(song.artist)}`;
-            const existing = songsByKey.get(key);
-            if (!existing) {
-                songsByKey.set(key, { ...song, id: key });
-            } else {
-                existing.cover ||= song.cover;
-                if (song.coverArtist && !ambiguousCoverArtists.has(key)) {
-                    if (existing.coverArtist && normalize(existing.coverArtist) !== normalize(song.coverArtist)) {
-                        existing.coverArtist = "";
-                        ambiguousCoverArtists.add(key);
-                    } else {
-                        existing.coverArtist = song.coverArtist;
+    const songs = [];
+    if (mode === "aggregate") {
+        const songsByKey = new Map();
+        const ambiguousCoverArtists = new Set();
+        for (const setlist of selected) {
+            for (const song of getSongs(setlist)) {
+                const key = `${normalize(song.title)}|${normalize(song.artist)}`;
+                const existing = songsByKey.get(key);
+                if (!existing) {
+                    songsByKey.set(key, { ...song, id: key });
+                } else {
+                    existing.cover ||= song.cover;
+                    if (song.coverArtist && !ambiguousCoverArtists.has(key)) {
+                        if (existing.coverArtist && normalize(existing.coverArtist) !== normalize(song.coverArtist)) {
+                            existing.coverArtist = "";
+                            ambiguousCoverArtists.add(key);
+                        } else {
+                            existing.coverArtist = song.coverArtist;
+                        }
                     }
                 }
             }
         }
+        const collator = new Intl.Collator("fr", { sensitivity: "base", numeric: true });
+        songs.push(...[...songsByKey.values()].sort((a, b) =>
+            collator.compare(a.title, b.title) || collator.compare(a.artist, b.artist) || a.id.localeCompare(b.id),
+        ));
     }
-    const collator = new Intl.Collator("fr", { sensitivity: "base", numeric: true });
-    const songs = [...songsByKey.values()].sort((a, b) =>
-        collator.compare(a.title, b.title) || collator.compare(a.artist, b.artist) || a.id.localeCompare(b.id),
-    );
-    const incomplete = selected.length < concertCount && !acceptIncomplete;
+    const incomplete = mode === "aggregate" && selected.length < concertCount && !acceptIncomplete;
     return {
         artist,
         source: {
-            method: useTour ? `${concertCount} concert(s) from the tour: ${tour}` : "Most recent documented concerts",
+            method: mode === "exact" ? "Recent concert choices" : useTour ? `${concertCount} concert(s) from the tour: ${tour}` : "Most recent documented concerts",
             period: allowOlder ? "Search expanded to older concerts" : "Last twelve months",
-            shows: selected.map(summarizeShow),
+            shows: selected.map((setlist) => summarizeShow(setlist, mode === "exact")),
+            ...(mode === "exact" ? {
+                exactSetlists: selected.map((setlist) => {
+                    const { key } = setlistIdentity(setlist);
+                    return { key, songs: getSongEntries(setlist, key) };
+                }),
+            } : {}),
             count: selected.length,
         },
         songs,
-        needsOlderConsent: incomplete && !allowOlder,
+        needsOlderConsent: mode === "exact"
+            ? selected.length < concertCount && !allowOlder
+            : incomplete && !allowOlder,
         needsIncompleteConsent: incomplete && allowOlder,
     };
 }

@@ -159,6 +159,65 @@ test("the union uses five shows, removes duplicates and tapes, and hides concert
     assert.equal(result.needsOlderConsent, false);
 });
 
+test("exact mode preserves ordered occurrences and versions without changing aggregate deduplication", async () => {
+    const first = show("same-event", "29-10-2026", []);
+    first.versionId = "revision-1";
+    first.sets.set = [
+        { song: [
+            { name: "Opening" },
+            { name: "Repeated" },
+            { name: "Repeated" },
+            { name: "Recorded intro", tape: true },
+        ] },
+        { encore: 1, song: [
+            { name: "Repeated" },
+            { name: "Finale", cover: { name: "Original artist" } },
+        ] },
+    ];
+    const revised = show("same-event", "29-10-2026", ["Revised"]);
+    revised.versionId = "revision-2";
+    const older = show("older-event", "28-10-2026", ["Older"]);
+    const pages = [{ total: 3, itemsPerPage: 20, setlist: [first, revised, older] }];
+
+    const exact = await search(fakeApi(pages).fetchImpl, { concertCount: 2, mode: "exact" });
+    assert.equal(exact.source.count, 2);
+    assert.deepEqual(exact.source.shows.map((item) => [item.id, item.versionId]), [
+        ["same-event", "revision-1"],
+        ["same-event", "revision-2"],
+    ]);
+    assert.equal("songs" in exact.source.shows[0], false);
+    const entries = exact.source.exactSetlists[0].songs;
+    assert.deepEqual(entries.map((entry) => entry.title), ["Opening", "Repeated", "Repeated", "Repeated", "Finale"]);
+    assert.deepEqual(entries.map((entry) => [entry.setIndex, entry.songIndex]), [[0, 0], [0, 1], [0, 2], [1, 0], [1, 1]]);
+    assert.equal(new Set(entries.map((entry) => entry.id)).size, entries.length);
+    assert.equal(entries[4].coverArtist, "Original artist");
+    assert.notEqual(exact.source.exactSetlists[0].key, exact.source.exactSetlists[1].key);
+
+    const aggregate = await search(fakeApi(pages).fetchImpl, { concertCount: 2 });
+    assert.equal(aggregate.source.count, 2);
+    assert.deepEqual(aggregate.source.shows.map((item) => item.url), [
+        "https://www.setlist.fm/setlist/example/2026/venue-same-event.html",
+        "https://www.setlist.fm/setlist/example/2026/venue-older-event.html",
+    ]);
+    assert.deepEqual(aggregate.songs.map((song) => song.title), ["Finale", "Older", "Opening", "Repeated"]);
+});
+
+test("exact mode stops after enough recent choices even across different tours", async () => {
+    const api = fakeApi([
+        { total: 4, itemsPerPage: 2, setlist: [
+            show("latest-a", "29-10-2026", ["A"], "Current tour"),
+            show("latest-b", "28-10-2026", ["B"], "Another tour"),
+        ] },
+        { total: 4, itemsPerPage: 2, setlist: [
+            show("older-a", "27-10-2026", ["C"], "Current tour"),
+            show("older-b", "26-10-2026", ["D"], "Another tour"),
+        ] },
+    ]);
+    const result = await search(api.fetchImpl, { concertCount: 2, mode: "exact" });
+    assert.deepEqual(api.calls, [1]);
+    assert.deepEqual(result.source.shows.map((item) => item.id), ["latest-a", "latest-b"]);
+});
+
 test("concert count boundaries control tour selection and cross-page coverage", async () => {
     const shows = Array.from({ length: 27 }, (_, i) => show(String(i + 1), `${String(29 - i).padStart(2, "0")}-10-2026`, [`Song ${i + 1}`]));
     const minimum = fakeApi([{ total: 27, itemsPerPage: 15, setlist: shows.slice(0, 15) }]);
@@ -199,10 +258,14 @@ test("setlist endpoint forwards omitted and explicit counts without coercion", a
     const end = extension.indexOf("\nasync function startCanvasServer(", start);
     const shows = Array.from({ length: 25 }, (_, i) => show(String(i), "29-10-2026", [`Song ${i}`]));
     const api = fakeApi([{ total: 25, itemsPerPage: 25, setlist: shows }]);
+    const modes = [];
     const context = {
         process: { env: { SETLISTFM_API_KEY: "test-key" } },
         readJson: async (req) => req.body,
-        loadSetlistSource: (options) => loadSetlistSource({ ...options, now, fetchImpl: api.fetchImpl }),
+        loadSetlistSource: (options) => {
+            modes.push(options.mode);
+            return loadSetlistSource({ ...options, now, fetchImpl: api.fetchImpl });
+        },
         sendJson: (res, status, body) => { res.status = status; res.body = body; },
     };
     runInNewContext(`${extension.slice(start, end)}\nglobalThis.route = routeApi;`, context);
@@ -213,11 +276,104 @@ test("setlist endpoint forwards omitted and explicit counts without coercion", a
         assert.equal(response.status, 200);
         assert.equal(response.body.source.count, expected);
     }
+    const exactResponse = {};
+    await context.route({ method: "POST", body: { artistMbid, concertCount: 1, mode: "exact" } }, exactResponse, url);
+    assert.equal(exactResponse.body.source.exactSetlists.length, 1);
+    assert.equal("songs" in exactResponse.body.source.shows[0], false);
+    assert.deepEqual(modes, ["aggregate", "aggregate", "aggregate", "exact"]);
     const calls = api.calls.length;
     for (const concertCount of ["5", null, 0, 26, 1.5]) {
         await assert.rejects(() => context.route({ method: "POST", body: { artistMbid, concertCount } }, {}, url), /whole number/);
     }
+    await assert.rejects(() => context.route({ method: "POST", body: { artistMbid, concertCount: 1, mode: "unexpected" } }, {}, url), /supported playlist mode/);
     assert.equal(api.calls.length, calls);
+});
+
+test("exact source requires one concert choice and blocks an oversized setlist before Spotify", async () => {
+    const html = await readFile(new URL("../com.github.copilot/extensions/concert-playlist-canvas/app.html", import.meta.url), "utf8");
+    const script = html.match(/<script>([\s\S]*?)<\/script>/)?.[1];
+    function element(tag = "") {
+        return {
+            tag, children: [], handlers: {}, attributes: {}, className: "", value: "",
+            append(...items) { this.children.push(...items); },
+            replaceChildren(...items) { this.children = items; },
+            setAttribute(name, value) { this.attributes[name] = value; },
+            addEventListener(name, handler) { this.handlers[name] = handler; },
+        };
+    }
+    const elements = new Map();
+    const get = (selector) => {
+        if (!elements.has(selector)) elements.set(selector, element());
+        return elements.get(selector);
+    };
+    const context = {
+        document: { querySelectorAll: () => [], querySelector: get, createElement: element },
+    };
+    runInNewContext(`${script}
+      globalThis.stateRef = state;
+      globalThis.renderSource = renderSource;
+      globalThis.updateMode = updateModePresentation;
+    `, context);
+    get("#playlist-mode").value = "exact";
+    context.updateMode();
+    assert.equal(context.stateRef.mode, "exact");
+    assert.equal(get("#concert-count-label").textContent, "Recent concerts to choose from");
+
+    const entry = (id) => ({ id, title: `Title ${id}`, artist: "Example", setIndex: 0, songIndex: 0, encore: 0 });
+    const exactSetlists = [
+        { key: "show-a", songs: [entry("a")] },
+        { key: "show-b", songs: [entry("b"), entry("c")] },
+    ];
+    const source = {
+        artist: "Example", songs: [],
+        source: {
+            count: 2, method: "Recent concert choices", period: "Last twelve months",
+            shows: exactSetlists.map((setlist, index) => ({
+                key: setlist.key, date: `0${index + 1}-10-2026`, venue: `Venue ${index + 1}`,
+                entries: setlist.songs.length, url: null,
+            })),
+            exactSetlists,
+        },
+        needsOlderConsent: false,
+        needsIncompleteConsent: false,
+    };
+    context.stateRef.mode = "exact";
+    context.renderSource(source, { mode: "exact", concertCount: 2 });
+    let root = get("#source-result");
+    let next = root.children.find((child) => child.textContent === "Continue to Spotify");
+    assert.equal(next.disabled, true);
+    const rows = root.children.find((child) => child.tag === "ul").children;
+    const firstRadio = rows[0].children[0].children[0];
+    firstRadio.handlers.change();
+    assert.deepEqual(context.stateRef.source.songs.map((song) => song.id), ["a"]);
+    assert.equal(root.children.find((child) => child.textContent === "Continue to Spotify").disabled, false);
+
+    const tooManySongs = Array.from({ length: 1001 }, (_, index) => entry(`large-${index}`));
+    const oversized = {
+        artist: "Example", songs: [],
+        source: {
+            count: 1, method: "Recent concert choices", period: "Last twelve months",
+            shows: [{ key: "oversized", date: "29-10-2026", venue: "Large Hall", entries: tooManySongs.length, url: null }],
+            exactSetlists: [{ key: "oversized", songs: tooManySongs }],
+        },
+    };
+    context.stateRef.selectedShowKey = "oversized";
+    context.renderSource(oversized, { mode: "exact", concertCount: 1 });
+    root = get("#source-result");
+    next = root.children.find((child) => child.textContent === "Continue to Spotify");
+    assert.equal(next.disabled, true);
+    assert.ok(root.children.some((child) => /exceeds the 1,000-entry playlist limit/.test(child.textContent)));
+});
+
+test("the Copilot source-summary action stays spoiler-free", async () => {
+    const extension = await readFile(new URL("../com.github.copilot/extensions/concert-playlist-canvas/extension.mjs", import.meta.url), "utf8");
+    const action = extension.match(/name: "show_source_summary",[\s\S]*?handler: async \(\) => \((\{[\s\S]*?\})\),/);
+    assert.ok(action);
+    const handler = runInNewContext(`(async () => (${action[1]}))`);
+    const response = await handler();
+    assert.equal(response.message, "The source and tracks are shown only in the local canvas; no Spotify content or concert order is sent to the agent.");
+    assert.deepEqual(Object.keys(response), ["message"]);
+    assert.doesNotMatch(JSON.stringify(response), /Opening|Repeated|Finale|spotify:track:/);
 });
 
 test("custom count retains older and incomplete coverage consent", async () => {
@@ -522,7 +678,7 @@ test("Spotify proposals are selected by preparation-wide frequency, with stable 
     assert.equal(context.choose({ matches: [a, b], track: null, manuallyChosen: true }, frequencies), null);
 });
 
-test("song rows highlight missing results and reveal the search editor only on title activation", async () => {
+test("song rows expose missing-result editors and keep matched titles editable", async () => {
     const html = await readFile(new URL("../com.github.copilot/extensions/concert-playlist-canvas/app.html", import.meta.url), "utf8");
     const script = html.match(/<script>([\s\S]*?)<\/script>/)?.[1];
     assert.ok(script);
@@ -531,6 +687,7 @@ test("song rows highlight missing results and reveal the search editor only on t
             children: [], classes: new Set(), handlers: {}, attributes: {},
             classList: { add(value) { this.owner.classes.add(value); } },
             append(...items) { this.children.push(...items); },
+            replaceChildren(...items) { this.children = items; },
             setAttribute(name, value) { this.attributes[name] = value; },
             addEventListener(name, handler) { this.handlers[name] = handler; },
             focus() { this.focused = true; },
@@ -553,14 +710,22 @@ test("song rows highlight missing results and reveal the search editor only on t
     const query = form.children[1];
     const search = form.children[2];
     assert.equal(title.textContent, "Exemple");
-    assert.equal(title.hidden, false);
-    assert.equal(form.hidden, true);
-    assert.equal(search.attributes["aria-label"], "Search Spotify");
-    title.handlers.click();
-    assert.equal(entry.editing, true);
     assert.equal(title.hidden, true);
     assert.equal(form.hidden, false);
-    assert.equal(query.focused, true);
+    assert.equal(query.value, "Exemple");
+    assert.equal(search.attributes["aria-label"], "Search Spotify");
+    const track = { title: "Exemple", artists: ["Artiste"], album: "Album", releaseDate: "2026" };
+    const matchedEntry = { include: true, track, matches: [track] };
+    const matched = context.makeRow(song, matchedEntry);
+    const matchedTitle = matched.children[1].children.find((child) => child.className === "song-title");
+    const matchedForm = matched.children[1].children.find((child) => child.className === "song-edit");
+    assert.equal(matchedTitle.hidden, false);
+    assert.equal(matchedForm.hidden, true);
+    matchedTitle.handlers.click();
+    assert.equal(matchedEntry.editing, true);
+    assert.equal(matchedTitle.hidden, true);
+    assert.equal(matchedForm.hidden, false);
+    assert.equal(matchedForm.children[1].focused, true);
     const failed = context.makeRow(song, { include: true, track: null, matches: [], error: "Erreur réseau" });
     assert.equal(failed.classes.has("no-results"), false);
     assert.ok(failed.children[1].children.some((child) => child.textContent === "Erreur réseau"));
@@ -665,6 +830,133 @@ test("preview shows one cover per album instead of repeating it for each track",
     assert.equal(continueButton.disabled, false);
 });
 
+test("exact mode allows exclusions, requires included matches and saves retained repeats in order", async () => {
+    const html = await readFile(new URL("../com.github.copilot/extensions/concert-playlist-canvas/app.html", import.meta.url), "utf8");
+    const script = html.match(/<script>([\s\S]*?)<\/script>/)?.[1];
+    function element(tag = "") {
+        return {
+            tag, children: [], handlers: {}, attributes: {}, className: "",
+            classList: { add() {} },
+            append(...items) { this.children.push(...items); },
+            replaceChildren(...items) { this.children = items; },
+            setAttribute(name, value) { this.attributes[name] = value; },
+            removeAttribute(name) { delete this.attributes[name]; },
+            addEventListener(name, handler) { this.handlers[name] = handler; },
+            focus() {},
+        };
+    }
+    const elements = new Map();
+    const get = (selector) => {
+        if (!elements.has(selector)) elements.set(selector, element());
+        return elements.get(selector);
+    };
+    const writes = [];
+    const context = {
+        document: { querySelectorAll: () => [], querySelector: get, createElement: element },
+        fetch: async (url, options) => {
+            writes.push({ url, body: JSON.parse(options.body) });
+            return { ok: true, json: async () => ({ url: "https://open.spotify.com/playlist/exact" }) };
+        },
+    };
+    runInNewContext(`${script}
+      globalThis.stateRef = state;
+      globalThis.makeRow = makeChoiceRow;
+      globalThis.update = updateSelectionState;
+      globalThis.preview = renderPreview;
+      globalThis.confirm = renderConfirmation;
+      globalThis.save = savePlaylist;
+    `, context);
+    const songs = [
+        { id: "opening", title: "Opening", artist: "Example", setIndex: 0, songIndex: 0, encore: 0 },
+        { id: "repeat-main", title: "Repeated", artist: "Example", setIndex: 0, songIndex: 1, encore: 0 },
+        { id: "repeat-encore", title: "Repeated", artist: "Example", setIndex: 1, songIndex: 0, encore: 1 },
+        { id: "excluded", title: "Excluded", artist: "Example", setIndex: 1, songIndex: 1, encore: 1 },
+    ];
+    const track = (id, uri, title, releaseDate) => ({
+        id, uri, title, album: `Album ${id}`, releaseDate, disc: 1, track: 1,
+        artists: ["Example"], image: "",
+    });
+    const tracks = [
+        track("opening", "spotify:track:0123456789012345678901", "Opening track", "2020"),
+        track("repeat-main", "spotify:track:1234567890123456789012", "Repeated track", "2025"),
+        track("repeat-encore", "spotify:track:0123456789012345678901", "Opening track", "2020"),
+        track("excluded", "spotify:track:2345678901234567890123", "Excluded track", "2026"),
+    ];
+    const state = context.stateRef;
+    state.mode = "exact";
+    state.selectedShowKey = "show-key";
+    state.source = {
+        artist: "Example",
+        songs,
+        source: { shows: [{ key: "show-key", date: "29-10-2026", venue: "Example Hall" }] },
+    };
+    state.choices = new Map(songs.map((song, index) => [song.id, {
+        include: true, track: index === 1 ? null : tracks[index], matches: index === 1 ? [] : [tracks[index]],
+    }]));
+    context.update();
+    assert.equal(get("#continue-to-preview").disabled, true);
+    const missing = context.makeRow(songs[1], state.choices.get("repeat-main"));
+    assert.equal(missing.children[0].checked, true);
+    assert.notEqual(missing.children[0].disabled, true);
+    assert.equal(missing.children[1].children.find((child) => child.className === "song-edit").hidden, false);
+    assert.ok(missing.children[1].children.some((child) => /search again, or uncheck/.test(child.textContent)));
+    missing.children[0].checked = false;
+    missing.children[0].handlers.change();
+    assert.equal(get("#continue-to-preview").disabled, false);
+    missing.children[0].checked = true;
+    missing.children[0].handlers.change();
+    assert.equal(get("#continue-to-preview").disabled, true);
+
+    for (const entry of state.choices.values()) entry.include = false;
+    for (const mode of ["aggregate", "exact"]) {
+        state.mode = mode;
+        context.update();
+        assert.equal(get("#continue-to-preview").disabled, true);
+        context.preview();
+        assert.equal(get("#continue-to-confirm").disabled, true);
+        context.confirm();
+        assert.equal(get("#save-playlist").disabled, true);
+        await context.save();
+        assert.equal(writes.length, 0);
+        assert.match(get("#save-status").textContent, /at least one matched track/);
+    }
+
+    state.choices.get("repeat-main").track = tracks[1];
+    for (const [id, entry] of state.choices) entry.include = id !== "excluded";
+    context.update();
+    assert.equal(get("#continue-to-preview").disabled, false);
+    context.preview();
+    assert.equal(get("#preview-heading").textContent, "Preview in setlist order");
+    const preview = get("#playlist-preview").children;
+    assert.deepEqual(preview.filter((item) => item.className === "preview-track")
+        .map((item) => item.children[1].textContent), [
+        "Opening track — Example", "Repeated track — Example", "Opening track — Example",
+    ]);
+    assert.deepEqual(preview.filter((item) => item.tag === "h3").map((item) => item.textContent), ["Set 1", "Encore 1"]);
+    context.confirm();
+    assert.equal(writes.length, 0);
+    assert.match(get("#confirm-summary").textContent, /29-10-2026 at Example Hall, in setlist order/);
+    await context.save();
+    assert.equal(writes.length, 1);
+    assert.equal(writes[0].body.mode, "exact");
+    assert.deepEqual(writes[0].body.tracks, [
+        "spotify:track:0123456789012345678901",
+        "spotify:track:1234567890123456789012",
+        "spotify:track:0123456789012345678901",
+    ]);
+
+    state.choices.get("opening").include = false;
+    state.choices.get("repeat-main").include = false;
+    state.choices.get("repeat-main").track = null;
+    state.choices.get("repeat-main").error = "Search unavailable";
+    state.choices.get("repeat-main").searching = true;
+    context.update();
+    assert.equal(get("#continue-to-preview").disabled, false);
+    context.confirm();
+    await context.save();
+    assert.deepEqual(writes[1].body.tracks, ["spotify:track:0123456789012345678901"]);
+});
+
 test("editing a title searches only that query, preserves the source title and handles failures", async () => {
     const html = await readFile(new URL("../com.github.copilot/extensions/concert-playlist-canvas/app.html", import.meta.url), "utf8");
     const script = html.match(/<script>([\s\S]*?)<\/script>/)?.[1];
@@ -677,7 +969,7 @@ test("editing a title searches only that query, preserves the source title and h
       globalThis.setSearch = (fn) => { searchSong = fn; };
     `, context);
     const song = { id: "1", title: "Titre original", artist: "Artiste" };
-    const entry = { include: true, track: { id: "old" }, matches: [], manuallyChosen: true };
+    const entry = { include: false, track: { id: "old" }, matches: [], manuallyChosen: true };
     let calls = 0;
     let resolveSearch;
     context.setSearch((source, title) => {
@@ -701,12 +993,14 @@ test("editing a title searches only that query, preserves the source title and h
     assert.equal(entry.manuallyChosen, false);
     assert.equal(entry.searching, false);
     assert.equal(entry.editing, false);
+    assert.equal(entry.include, false);
     context.setSearch(async () => { throw new Error("Échec"); });
     await context.retry(song, entry, "Nouvelle recherche");
     assert.equal(entry.matches.length, 0);
     assert.ok(entry.error);
     assert.equal(entry.searching, false);
     assert.equal(entry.editing, true);
+    assert.equal(entry.include, false);
 });
 
 test("an empty Spotify search retries without a leading article and rejects unrelated alternatives", async () => {
@@ -857,12 +1151,37 @@ test("playlist API only creates private playlists and refuses existing targets w
     assert.equal(calls[0].path, "/me/playlists");
     assert.equal(calls[0].method, "POST");
     assert.equal(calls[0].body.name, body.name);
+    assert.equal(calls[0].body.description, "Spoiler-free concert preparation — setlist sorted by album.");
     assert.equal(calls[0].body.public, false);
     assert.equal(calls[0].body.collaborative, false);
     assert.deepEqual(calls.slice(1).map((call) => [call.path, call.method, call.body.uris.length]), [
         ["/playlists/created/items", "POST", 100],
         ["/playlists/created/items", "POST", 1],
     ]);
+    calls.length = 0;
+    const ordered = Array.from({ length: 201 }, (_, index) =>
+        `spotify:track:${index % 2 ? "0123456789012345678901" : "1234567890123456789012"}`);
+    await context.route({ method: "POST", body: { ...body, mode: "exact", tracks: ordered } }, {}, url);
+    assert.equal(calls[0].body.description, "Concert setlist in performance order.");
+    assert.equal(calls[0].body.public, false);
+    assert.deepEqual(calls.slice(1).map((call) => call.body.uris), [
+        ordered.slice(0, 100),
+        ordered.slice(100, 200),
+        ordered.slice(200),
+    ]);
+    calls.length = 0;
+    for (const mode of ["aggregate", "exact"]) {
+        await assert.rejects(() => context.route({
+            method: "POST", body: { ...body, mode, tracks: [] },
+        }, {}, url), /between 1 and 1,000/);
+        assert.equal(calls.length, 0);
+    }
+    await assert.rejects(() => context.route({
+        method: "POST",
+        body: { ...body, mode: "exact", tracks: Array.from({ length: 1001 }, () => tracks[0]) },
+    }, {}, url), /between 1 and 1,000/);
+    await assert.rejects(() => context.route({ method: "POST", body: { ...body, mode: "unknown" } }, {}, url), /Invalid playlist mode/);
+    assert.equal(calls.length, 0);
     calls.length = 0;
     await context.route({ method: "POST", body: { ...body, playlistId: "" } }, {}, url);
     assert.equal(calls[0].path, "/me/playlists");
@@ -909,6 +1228,7 @@ test("confirmation date uses the local calendar and the confirmed name is stable
         return {
             value: "", checked: false, disabled: false, hidden: false, handlers: {}, textContent: "",
             addEventListener(name, handler) { this.handlers[name] = handler; },
+            setAttribute() {},
         };
     }
     const elements = new Map();
@@ -964,6 +1284,123 @@ test("confirmation date uses the local calendar and the confirmed name is stable
     assert.equal(context.stateRef.confirmedName, "Waiting for Example 20261201");
 });
 
+test("single-concert names use available metadata and editable names respect suffix and length limits", async () => {
+    const concert = show("one", "29-10-2026", ["Song"]);
+    concert.venue.city = { name: "Paris", country: { name: "France" } };
+    const api = fakeApi([{ total: 1, itemsPerPage: 20, setlist: [concert] }]);
+    const source = await search(api.fetchImpl, { concertCount: 1 });
+    assert.equal(source.source.shows[0].location, "Salle one, Paris, France");
+    const missing = show("missing", "28-10-2026", ["Song"]);
+    delete missing.venue;
+    const missingApi = fakeApi([{ total: 1, itemsPerPage: 20, setlist: [missing] }]);
+    const missingSource = await search(missingApi.fetchImpl, { concertCount: 1 });
+    assert.equal(missingSource.source.shows[0].location, "");
+
+    const html = await readFile(new URL("../com.github.copilot/extensions/concert-playlist-canvas/app.html", import.meta.url), "utf8");
+    const script = html.match(/<script>([\s\S]*?)<\/script>/)[1];
+    const elements = new Map();
+    const get = (selector) => {
+        if (!elements.has(selector)) elements.set(selector, {
+            value: "", checked: false, disabled: false, handlers: {}, attributes: {},
+            addEventListener(name, handler) { this.handlers[name] = handler; },
+            setAttribute(name, value) { this.attributes[name] = value; },
+        });
+        return elements.get(selector);
+    };
+    class LocalDate extends Date {
+        getFullYear() { return 2026; }
+        getMonth() { return 10; }
+        getDate() { return 30; }
+    }
+    const writes = [];
+    const context = {
+        Date: LocalDate,
+        document: { querySelectorAll: () => [], querySelector: get },
+        fetch: async (url, options) => {
+            writes.push(JSON.parse(options.body));
+            return { ok: true, json: async () => ({ url: "https://open.spotify.com/playlist/example" }) };
+        },
+    };
+    runInNewContext(`${script}
+      globalThis.stateRef = state;
+      globalThis.render = renderConfirmation;
+      globalThis.select = selectExactSetlist;
+      globalThis.save = savePlaylist;
+      renderSource = () => {};
+      selectedTracks = () => [{ track: { uri: "spotify:track:0123456789012345678901" } }];
+    `, context);
+    const state = context.stateRef;
+    state.source = source;
+    context.render();
+    assert.equal(state.confirmedName, "Artiste exemple - Salle one, Paris, France - 29-10-2026");
+    get("#include-date").checked = true;
+    get("#include-date").handlers.change();
+    assert.equal(state.confirmedName, "Artiste exemple - Salle one, Paris, France - 29-10-2026 20261130");
+    context.render();
+    assert.equal(state.confirmedName.match(/20261130/g).length, 1);
+    get("#playlist-name").value = "My concert";
+    get("#playlist-name").handlers.input();
+    context.render();
+    assert.equal(state.confirmedName, "My concert 20261130");
+    get("#include-date").checked = false;
+    get("#include-date").handlers.change();
+    assert.equal(state.confirmedName, "My concert");
+    for (const invalid of [" ", "x".repeat(101)]) {
+        get("#playlist-name").value = invalid;
+        get("#playlist-name").handlers.input();
+        assert.equal(get("#save-playlist").disabled, true);
+        assert.equal(get("#playlist-name").attributes["aria-invalid"], "true");
+        await context.save();
+        assert.equal(writes.length, 0);
+    }
+    get("#playlist-name").value = "x".repeat(100);
+    get("#playlist-name").handlers.input();
+    assert.equal(get("#save-playlist").disabled, false);
+    get("#include-date").checked = true;
+    get("#include-date").handlers.change();
+    assert.equal(get("#save-playlist").disabled, true);
+    assert.equal(get("#playlist-name").value.length, 100);
+    await context.save();
+    assert.equal(writes.length, 0);
+    get("#playlist-name").value = "x".repeat(91);
+    get("#playlist-name").handlers.input();
+    assert.equal(state.confirmedName.length, 100);
+    await context.save();
+    assert.equal(writes[0].name, `${"x".repeat(91)} 20261130`);
+
+    state.mode = "exact";
+    const choices = {
+        artist: "Example",
+        source: {
+            shows: [
+                { key: "a", location: "Hall A, France", date: "29-10-2026" },
+                { key: "b", location: "Hall B, Belgium", date: "28-10-2026" },
+            ],
+            exactSetlists: [{ key: "a", songs: [] }, { key: "b", songs: [] }],
+        },
+    };
+    context.select(choices, "a", {});
+    context.render();
+    assert.equal(state.confirmedName, "Example - Hall A, France - 29-10-2026 20261130");
+    get("#playlist-name").value = "Custom A";
+    get("#playlist-name").handlers.input();
+    context.select(choices, "b", {});
+    context.render();
+    assert.equal(state.confirmedName, "Example - Hall B, Belgium - 28-10-2026 20261130");
+    state.mode = "aggregate";
+    state.playlistName = null;
+    context.render();
+    assert.equal(state.confirmedName, "Waiting for Example 20261130");
+    state.source = missingSource;
+    context.render();
+    assert.equal(state.confirmedName, "Artiste exemple - 28-10-2026 20261130");
+    assert.doesNotMatch(state.confirmedName, /Venue not specified|undefined|null/);
+    state.source = { artist: "x".repeat(150), source: { shows: [] } };
+    context.render();
+    assert.equal(state.confirmedName.length, 100);
+    assert.equal(get("#save-playlist").disabled, false);
+});
+
 test("restart clears a preparation without a write and preserves connection", async () => {
     const html = await readFile(new URL("../com.github.copilot/extensions/concert-playlist-canvas/app.html", import.meta.url), "utf8");
     assert.match(html, /id="restart-preparation"/);
@@ -997,6 +1434,9 @@ test("restart clears a preparation without a write and preserves connection", as
     state.selectedArtist = { mbid: artistMbid };
     state.artists = [state.selectedArtist];
     state.choices.set("song", {});
+    state.mode = "exact";
+    state.playlistName = "Previous name";
+    get("#playlist-mode").value = "exact";
     get("#artist-name").value = "Previous";
     get("#concert-count").value = "25";
     get("#include-date").checked = true;
@@ -1011,6 +1451,10 @@ test("restart clears a preparation without a write and preserves connection", as
     assert.equal(state.connected, true);
     assert.equal(state.source, null);
     assert.equal(state.selectedArtist, null);
+    assert.equal(state.mode, "aggregate");
+    assert.equal(state.playlistName, null);
+    assert.equal(get("#playlist-name").value, "");
+    assert.equal(get("#playlist-mode").value, "aggregate");
     assert.equal(state.choices.size, 0);
     assert.equal(get("#artist-name").value, "");
     assert.equal(get("#concert-count").value, "5");
@@ -1048,6 +1492,7 @@ test("a Spotify save locks restart and date until the request finishes", async (
     const saving = context.save();
     assert.equal(get("#restart-preparation").disabled, true);
     assert.equal(get("#include-date").disabled, true);
+    assert.equal(get("#playlist-name").disabled, true);
     get("#restart-preparation").handlers.click();
     assert.equal(context.stateRef.source.artist, "Example");
     finish({ ok: true, json: async () => ({ url: "https://open.spotify.com/playlist/example" }) });

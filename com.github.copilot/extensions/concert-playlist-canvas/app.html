@@ -84,6 +84,8 @@
     .show-list { padding-left: 1.25rem; }
     .show-list li { margin: .25rem 0; }
     .show-link { margin-left: .5rem; color: var(--green-ink); font-size: .82rem; }
+    .concert-choice { display: flex; align-items: flex-start; gap: .55rem; }
+    .concert-choice input[type="radio"] { width: 1.15rem; min-height: 1.15rem; flex: 0 0 1.15rem; margin-top: .25rem; accent-color: var(--green-border); }
     .song-row { display: grid; grid-template-columns: 2rem minmax(0, 1fr); gap: .65rem; padding: .7rem 0; border-top: 1px solid #e0e7e3; }
     .song-row.no-results { margin: .4rem 0; padding: .7rem; border: 2px solid #9a5700; border-radius: .45rem; background: #fff5e3; }
     .no-results-message { color: #713e00; font-weight: 700; }
@@ -136,7 +138,7 @@
   <main>
     <div class="notice" role="note">
       <strong>Your Spotify data stays in this local interface.</strong>
-      Track titles are never sent to Copilot; the concert running order is not displayed.
+      Track titles and setlist details stay in this local interface and are never sent to Copilot.
     </div>
     <h1 tabindex="-1">Waiting for <span id="artist-heading">your artist</span></h1>
     <ol class="steps" aria-label="Steps">
@@ -149,7 +151,12 @@
 
     <section data-step="source">
       <h2>Choose the setlist.fm source</h2>
-      <p class="muted">Songs from the selected concerts are deduplicated and displayed without their concert order.</p>
+      <p id="source-instructions" class="muted">Songs from the selected concerts are deduplicated and displayed without their concert order.</p>
+      <label for="playlist-mode">Playlist mode</label>
+      <select id="playlist-mode">
+        <option value="aggregate">Multiple-concert playlist</option>
+        <option value="exact">Exact concert setlist</option>
+      </select>
       <label for="artist-name">Search for an artist</label>
       <input id="artist-name" type="search" maxlength="200" autocomplete="off">
       <button id="search-artists" type="button">Search</button>
@@ -158,7 +165,7 @@
         <label for="artist-choice">Choose an artist</label>
         <select id="artist-choice"></select>
       </div>
-      <label for="concert-count">Number of concerts</label>
+      <label id="concert-count-label" for="concert-count">Number of concerts</label>
       <input id="concert-count" type="number" min="1" max="25" step="1" value="5" required aria-describedby="concert-count-hint concert-count-status">
       <p id="concert-count-hint" class="muted">Choose 1 to 25 concerts. The default is 5.</p>
       <p id="concert-count-status" role="status" aria-live="polite"></p>
@@ -178,7 +185,7 @@
 
     <section data-step="selection" hidden>
       <h2>Review Spotify versions</h2>
-      <p class="muted">The most frequent match in this preparation is preselected; ties use Spotify's first result. Check the versions: the original studio version is not guaranteed. Uncheck tracks to exclude them. Covers will be placed at the end.</p>
+      <p id="selection-instructions" class="muted">The most frequent match in this preparation is preselected; ties use Spotify's first result. Check the versions: the original studio version is not guaranteed. Uncheck tracks to exclude them. Covers will be placed at the end.</p>
       <p id="search-status" role="status" aria-live="polite"></p>
       <div id="song-choices"></div>
       <button data-back="connect">Back</button>
@@ -186,8 +193,8 @@
     </section>
 
     <section data-step="preview" hidden>
-      <h2>Preview by album</h2>
-      <p class="muted">Albums are ordered newest to oldest, with covers at the end. Concert order is not used.</p>
+      <h2 id="preview-heading">Preview by album</h2>
+      <p id="preview-description" class="muted">Albums are ordered newest to oldest, with covers at the end. Concert order is not used.</p>
       <div id="playlist-preview"></div>
       <button data-back="selection">Back to selection</button>
       <button class="primary" id="continue-to-confirm" disabled>Continue to confirmation</button>
@@ -196,6 +203,10 @@
     <section data-step="confirm" hidden>
       <h2 id="confirm-heading">Confirm</h2>
       <div id="confirm-summary"></div>
+      <label for="playlist-name">Playlist name</label>
+      <input id="playlist-name" type="text" maxlength="100" aria-describedby="playlist-name-hint playlist-name-status">
+      <p id="playlist-name-hint" class="muted">Up to 100 characters including the optional suffix. The suggested name uses the concert date; the suffix uses today's local date.</p>
+      <p id="playlist-name-status" role="status" aria-live="polite"></p>
       <div id="date-option">
         <label><input id="include-date" type="checkbox"> Add today's date (YYYYMMDD) to the new playlist name</label>
       </div>
@@ -212,7 +223,7 @@
     const state = {
       source: null, choices: new Map(), connected: false, saving: false,
       artists: [], selectedArtist: null, artistSearchVersion: 0, sourceVersion: 0,
-      confirmedName: "",
+      confirmedName: "", playlistName: null, mode: "aggregate", selectedShowKey: null,
     };
     const sections = [...document.querySelectorAll("[data-step]")];
     const indicators = [...document.querySelectorAll(".steps li")];
@@ -254,52 +265,101 @@
       return item;
     }
 
+    function showLink(show) {
+      if (!show.url) return text("span", "Link unavailable", "show-link muted");
+      const link = text("a", "setlist.fm ↗", "show-link");
+      link.href = show.url;
+      link.target = "_blank";
+      link.rel = "noopener noreferrer";
+      link.setAttribute("aria-label", `View the setlist for ${show.date} at ${show.venue} on setlist.fm (opens in a new tab; contains spoilers)`);
+      return link;
+    }
+
     function renderSource(source, criteria) {
       const root = $("#source-result");
       root.replaceChildren();
       const stats = text("div", "", "stats");
-      stats.append(
-        makeStat(source.source.count, source.source.count === 1 ? "concert" : "concerts"),
-        makeStat(source.songs.length, source.songs.length === 1 ? "unique track" : "unique tracks"),
-        makeStat(source.songs.filter((song) => song.cover).length, "identified covers"),
-      );
+      const exactMode = criteria.mode === "exact";
+      if (exactMode) {
+        const entryCount = source.source.exactSetlists.reduce((sum, setlist) => sum + setlist.songs.length, 0);
+        stats.append(
+          makeStat(source.source.count, source.source.count === 1 ? "concert choice" : "concert choices"),
+          makeStat(entryCount, entryCount === 1 ? "eligible entry" : "eligible entries"),
+        );
+      } else {
+        stats.append(
+          makeStat(source.source.count, source.source.count === 1 ? "concert" : "concerts"),
+          makeStat(source.songs.length, source.songs.length === 1 ? "unique track" : "unique tracks"),
+          makeStat(source.songs.filter((song) => song.cover).length, "identified covers"),
+        );
+      }
       root.append(text("p", `${source.source.method} · ${source.source.period}`), stats);
       const list = text("ul", "", "show-list");
       for (const show of source.source.shows) {
-        const item = text("li", `${show.date} · ${show.venue} · ${show.entries} usable entries`);
-        if (show.url) {
-          const link = text("a", "setlist.fm ↗", "show-link");
-          link.href = show.url;
-          link.target = "_blank";
-          link.rel = "noopener noreferrer";
-          link.setAttribute("aria-label", `View the setlist for ${show.date} at ${show.venue} on setlist.fm (opens in a new tab; contains spoilers)`);
-          item.append(link);
+        const item = exactMode
+          ? text("li", "", "")
+          : text("li", `${show.date} · ${show.venue} · ${show.entries} usable entries`);
+        if (exactMode) {
+          const label = document.createElement("label");
+          label.className = "concert-choice";
+          const radio = document.createElement("input");
+          radio.type = "radio";
+          radio.name = "concert-choice";
+          radio.value = show.key;
+          radio.checked = state.selectedShowKey === show.key;
+          radio.setAttribute("aria-label", `Select the concert on ${show.date} at ${show.venue}`);
+          radio.addEventListener("change", () => selectExactSetlist(source, show.key, criteria));
+          const setlist = source.source.exactSetlists.find((entry) => entry.key === show.key);
+          label.append(radio, text("span", `${show.date} · ${show.venue} · ${setlist?.songs.length ?? show.entries} eligible entries`));
+          item.append(label, showLink(show));
         } else {
-          item.append(text("span", "Link unavailable", "show-link muted"));
+          item.append(showLink(show));
         }
         list.append(item);
       }
       root.append(list, text("p", "Setlist links open the full concert setlist and may reveal the running order.", "muted"));
       if (source.needsOlderConsent || source.needsIncompleteConsent) {
-        const message = source.needsOlderConsent
-          ? `Fewer than ${criteria.concertCount ?? 5} documented concerts were found in the last twelve months. Search for older concerts?`
-          : `Fewer than ${criteria.concertCount ?? 5} documented concerts are available even after expanding the search.`;
+        const message = exactMode
+          ? `Fewer than ${criteria.concertCount ?? 5} recent concerts were found. Choose from those available or search older concerts.`
+          : source.needsOlderConsent
+            ? `Fewer than ${criteria.concertCount ?? 5} documented concerts were found in the last twelve months. Search for older concerts?`
+            : `Fewer than ${criteria.concertCount ?? 5} documented concerts are available even after expanding the search.`;
         root.append(text("p", message));
         if (source.needsOlderConsent) {
           const expand = text("button", "Search older concerts", "primary");
           expand.addEventListener("click", () => loadSource({ ...criteria, allowOlder: true }));
           root.append(expand);
         }
-        if (source.source.count) {
+        if (source.source.count && !exactMode) {
           const continuePartial = text("button", `Continue with ${source.source.count} concert(s)`);
           continuePartial.addEventListener("click", () => loadSource({ ...criteria, acceptIncomplete: true }));
           root.append(continuePartial);
         }
-        return;
+        if (!exactMode) return;
       }
       const next = text("button", "Continue to Spotify", "primary");
+      next.disabled = exactMode && (!state.selectedShowKey || exactSetlistTooLarge(source, state.selectedShowKey));
       next.addEventListener("click", beginConnection);
       root.append(next);
+      if (exactMode && state.selectedShowKey && exactSetlistTooLarge(source, state.selectedShowKey)) {
+        root.append(text("p", "This setlist exceeds the 1,000-entry playlist limit and cannot be saved as one playlist.", "no-results-message"));
+      }
+    }
+
+    function exactSetlistTooLarge(source, key) {
+      const setlist = source.source.exactSetlists.find((entry) => entry.key === key);
+      return Boolean(setlist && setlist.songs.length > 1000);
+    }
+
+    function selectExactSetlist(source, key, criteria) {
+      const setlist = source.source.exactSetlists.find((entry) => entry.key === key);
+      if (!setlist) throw new Error("The selected concert is no longer available.");
+      state.selectedShowKey = key;
+      state.playlistName = null;
+      state.source = source;
+      state.source.songs = setlist.songs;
+      state.choices = new Map(setlist.songs.map((song) => [song.id, { include: true, track: null, matches: [] }]));
+      renderSource(source, criteria);
     }
 
     async function beginConnection() {
@@ -466,16 +526,16 @@
       });
       await Promise.all(workers);
       renderChoiceRows();
-      $("#search-status").textContent = "Choose a version or uncheck tracks to exclude them.";
+      $("#search-status").textContent = "Choose a version, edit a search title, or uncheck tracks to exclude them.";
     }
 
     function makeChoiceRow(song, entry) {
+      entry.editing ??= !entry.matches.length;
       const row = text("div", "", "song-row");
       if (!entry.searching && !entry.error && !entry.matches.length) row.classList.add("no-results");
       const include = document.createElement("input");
       include.type = "checkbox";
       include.checked = entry.include;
-      include.disabled = Boolean(entry.searching);
       include.setAttribute("aria-label", `Include ${song.title}`);
       const info = text("div", "", "song-info");
       const title = text("button", entry.queryTitle ?? song.title, "song-title");
@@ -526,7 +586,9 @@
       if (entry.queryError) info.append(text("p", entry.queryError, "no-results-message"));
       if (entry.searching) info.append(text("p", "Searching Spotify…", "muted"));
       else if (entry.error) info.append(text("p", entry.error, "muted"));
-      else if (!entry.matches.length) info.append(text("p", "No Spotify results: uncheck this track to continue.", "no-results-message"));
+      else if (!entry.matches.length) info.append(text("p",
+        "No Spotify results. Edit the search title and search again, or uncheck this track to continue.",
+        "no-results-message"));
       include.addEventListener("change", () => { entry.include = include.checked; updateSelectionState(); });
       if (entry.searching || !entry.matches.length) {
         const unavailable = text("button", entry.searching ? "Searching Spotify…" : entry.error ? "Search unavailable" : "No versions found", "version-unavailable");
@@ -598,67 +660,114 @@
     }
 
     function selectedTracks() {
-      return state.source.songs
+      const tracks = state.source.songs
         .map((song) => ({ song, ...state.choices.get(song.id) }))
-        .filter((item) => item.include && item.track)
-        .sort((a, b) => {
-          if (a.song.cover !== b.song.cover) return a.song.cover ? 1 : -1;
-          return b.track.releaseDate.localeCompare(a.track.releaseDate)
-            || a.track.album.localeCompare(b.track.album)
-            || a.track.disc - b.track.disc
-            || a.track.track - b.track.track;
-        });
+        .filter((item) => item.track && item.include);
+      if (state.mode === "exact") return tracks;
+      return tracks.sort((a, b) => {
+        if (a.song.cover !== b.song.cover) return a.song.cover ? 1 : -1;
+        return b.track.releaseDate.localeCompare(a.track.releaseDate)
+          || a.track.album.localeCompare(b.track.album)
+          || a.track.disc - b.track.disc
+          || a.track.track - b.track.track;
+      });
     }
 
     function updateSelectionState() {
       const chosen = selectedTracks();
+      const tooMany = state.mode === "exact" && state.source.songs.length > 1000;
       const unresolved = state.source.songs.some((song) => {
         const entry = state.choices.get(song.id);
-        return entry.searching || (entry.include && !entry.track);
+        return entry.include && (entry.searching || !entry.track);
       });
-      $("#continue-to-preview").disabled = !chosen.length || unresolved;
+      $("#continue-to-preview").disabled = tooMany || !chosen.length || unresolved;
+      if (tooMany) {
+        $("#search-status").textContent = "This exact setlist exceeds the 1,000-entry playlist limit and cannot be saved as one playlist.";
+      }
     }
 
     function renderPreview() {
       const tracks = selectedTracks();
       const root = $("#playlist-preview");
       root.replaceChildren();
+      const exactMode = state.mode === "exact";
+      $("#preview-heading").textContent = exactMode ? "Preview in setlist order" : "Preview by album";
+      $("#preview-description").textContent = exactMode
+        ? "Selected entries keep their set and encore order, including repeated entries. Unchecked entries are excluded."
+        : "Albums are ordered newest to oldest, with covers at the end. Concert order is not used.";
       let currentAlbum = "";
-      for (const item of tracks) {
-        const albumKey = `${item.track.album}|${item.track.releaseDate}`;
-        if (albumKey !== currentAlbum) {
-          currentAlbum = albumKey;
-          const album = text("div", "", "album-row");
-          if (item.track.image) {
-            const image = document.createElement("img");
-            image.className = "album-cover";
-            image.src = item.track.image;
-            image.alt = "";
-            image.referrerPolicy = "no-referrer";
-            album.append(image);
+      let currentSet = -1;
+      tracks.forEach((item, index) => {
+        if (exactMode) {
+          if (item.song.setIndex !== currentSet) {
+            currentSet = item.song.setIndex;
+            const label = Number(item.song.encore) > 0 ? `Encore ${item.song.encore}` : `Set ${currentSet + 1}`;
+            root.append(text("h3", label));
           }
-          album.append(text("h3", `${item.track.album} · ${item.track.releaseDate || "unknown year"}${item.song.cover ? " · covers" : ""}`));
-          root.append(album);
+        } else {
+          const albumKey = `${item.track.album}|${item.track.releaseDate}`;
+          if (albumKey !== currentAlbum) {
+            currentAlbum = albumKey;
+            const album = text("div", "", "album-row");
+            if (item.track.image) {
+              const image = document.createElement("img");
+              image.className = "album-cover";
+              image.src = item.track.image;
+              image.alt = "";
+              image.referrerPolicy = "no-referrer";
+              album.append(image);
+            }
+            album.append(text("h3", `${item.track.album} · ${item.track.releaseDate || "unknown year"}${item.song.cover ? " · covers" : ""}`));
+            root.append(album);
+          }
         }
         const row = text("div", "", "preview-track");
+        if (exactMode) row.append(text("span", `${index + 1}.`, "muted"));
         row.append(text("span", `${item.track.title} — ${item.track.artists.join(", ")}`));
         root.append(row);
-      }
+      });
       $("#continue-to-confirm").disabled = !tracks.length;
+    }
+
+    function defaultPlaylistName() {
+      const shows = state.source.source?.shows ?? [];
+      const show = state.mode === "exact"
+        ? shows.find((item) => item.key === state.selectedShowKey)
+        : shows.length === 1 ? shows[0] : null;
+      return show
+        ? [state.source.artist, show.location, show.date].filter(Boolean).join(" - ")
+        : `Waiting for ${state.source.artist}`;
+    }
+
+    function playlistNameError(name) {
+      return !name || name.length > 100
+        ? "Enter a playlist name between 1 and 100 characters, including the optional date suffix."
+        : "";
     }
 
     function renderConfirmation() {
       const today = new Date();
       const date = `${today.getFullYear()}${String(today.getMonth() + 1).padStart(2, "0")}${String(today.getDate()).padStart(2, "0")}`;
-      const baseName = `Waiting for ${state.source.artist}`;
-      const name = `${baseName}${$("#include-date").checked ? ` ${date}` : ""}`;
+      const suffix = $("#include-date").checked ? ` ${date}` : "";
+      const baseName = state.playlistName ?? defaultPlaylistName().slice(0, 100 - suffix.length);
+      $("#playlist-name").value = baseName;
+      const name = baseName.trim() ? `${baseName.trim()}${suffix}` : "";
+      const nameError = playlistNameError(name);
+      $("#playlist-name-status").textContent = nameError;
+      $("#playlist-name").setAttribute("aria-invalid", String(Boolean(nameError)));
       state.confirmedName = name;
       const tracks = selectedTracks();
       $("#confirm-heading").textContent = "Create a private playlist?";
-      $("#confirm-summary").textContent = `${tracks.length} tracks selected for “${name}”.`;
+      if (state.mode === "exact") {
+        const show = state.source.source.shows.find((item) => item.key === state.selectedShowKey);
+        $("#confirm-summary").textContent = `${tracks.length} tracks from ${show?.date ?? "the selected concert"} at ${show?.venue ?? "the selected venue"}, in setlist order, selected for “${name}”.`;
+      } else {
+        $("#confirm-summary").textContent = `${tracks.length} tracks selected for “${name}”.`;
+      }
       $("#confirm-warning").textContent = "The new playlist will be private. Nothing will be written until you confirm.";
       if (!state.saving) {
-        $("#save-playlist").disabled = false;
+        $("#save-playlist").disabled = !tracks.length || Boolean(nameError);
+        $("#playlist-name").disabled = false;
         $("#include-date").disabled = false;
         $("#save-status").textContent = "";
         $("#playlist-link").hidden = true;
@@ -667,15 +776,27 @@
 
     async function savePlaylist() {
       if (state.saving) return;
+      const tracks = selectedTracks();
+      if (!tracks.length) {
+        $("#save-status").textContent = "Select at least one matched track before saving.";
+        return;
+      }
+      const nameError = playlistNameError(state.confirmedName);
+      if (nameError) {
+        $("#save-status").textContent = nameError;
+        return;
+      }
       const button = $("#save-playlist");
       const back = document.querySelector('[data-step="confirm"] [data-back]');
       const restart = $("#restart-preparation");
       const dateOption = $("#include-date");
+      const nameInput = $("#playlist-name");
       state.saving = true;
       button.disabled = true;
       back.disabled = true;
       restart.disabled = true;
       dateOption.disabled = true;
+      nameInput.disabled = true;
       let saved = false;
       $("#save-status").textContent = "Saving to Spotify…";
       $("#playlist-link").hidden = true;
@@ -684,7 +805,8 @@
           method: "POST",
           body: JSON.stringify({
             name: state.confirmedName,
-            tracks: selectedTracks().map((item) => item.track.uri),
+            mode: state.mode,
+            tracks: tracks.map((item) => item.track.uri),
           }),
         });
         $("#save-status").textContent = "Playlist saved.";
@@ -699,6 +821,7 @@
         back.disabled = false;
         restart.disabled = false;
         dateOption.disabled = saved;
+        nameInput.disabled = saved;
         if (!saved) button.disabled = false;
       }
     }
@@ -710,11 +833,17 @@
       state.artists = [];
       state.selectedArtist = null;
       state.confirmedName = "";
+      $("#playlist-name").value = "";
+      $("#playlist-name").disabled = false;
+      $("#playlist-name").setAttribute("aria-invalid", "false");
+      $("#playlist-name-status").textContent = "";
       $("#artist-name").value = "";
       $("#artist-heading").textContent = "your artist";
       $("#artist-search-status").textContent = "";
       $("#artist-results").hidden = true;
       $("#artist-choice").replaceChildren();
+      $("#playlist-mode").value = "aggregate";
+      updateModePresentation();
       $("#concert-count").value = "5";
       $("#concert-count").setAttribute("aria-invalid", "false");
       $("#concert-count-status").textContent = "";
@@ -747,16 +876,17 @@
       $("#source-result").replaceChildren(text("p", "Loading setlists…", "muted"));
       state.source = null;
       state.choices.clear();
+      const requestCriteria = { ...criteria, mode: criteria.mode ?? state.mode };
       try {
         const result = await request("/api/setlists", {
           method: "POST",
-          body: JSON.stringify(criteria),
+          body: JSON.stringify(requestCriteria),
         });
         if (version !== state.sourceVersion) return;
         state.source = result;
         state.choices = new Map(result.songs.map((song) => [song.id, { include: true, track: null, matches: [] }]));
         $("#artist-heading").textContent = result.artist;
-        renderSource(result, criteria);
+        renderSource(result, requestCriteria);
       } catch (error) {
         if (version === state.sourceVersion) showError($("#source-result"), error);
       } finally {
@@ -767,6 +897,8 @@
     function clearSource() {
       state.sourceVersion++;
       state.source = null;
+      state.selectedShowKey = null;
+      state.playlistName = null;
       state.choices.clear();
       $("#source-result").replaceChildren();
     }
@@ -779,6 +911,24 @@
 
     function updateSourceButton() {
       $("#load-source").disabled = !state.selectedArtist || selectedConcertCount() === null;
+    }
+
+    function updateModePresentation() {
+      state.mode = $("#playlist-mode").value === "exact" ? "exact" : "aggregate";
+      const exactMode = state.mode === "exact";
+      $("#source-instructions").textContent = exactMode
+        ? "Choose one concert to prepare its setlist in the original set and encore order."
+        : "Songs from the selected concerts are deduplicated and displayed without their concert order.";
+      $("#concert-count-label").textContent = exactMode ? "Recent concerts to choose from" : "Number of concerts";
+      $("#concert-count-hint").textContent = exactMode
+        ? "Choose 1 to 25 recent concert choices. The default is 5."
+        : "Choose 1 to 25 concerts. The default is 5.";
+      $("#load-source").textContent = exactMode ? "Load concert choices" : "Load recent setlists";
+      $("#selection-instructions").textContent = exactMode
+        ? "Check the entries to include and choose their Spotify versions. Edit a search title to find a match, or uncheck any entry to exclude it. Selected entries keep their setlist order."
+        : "The most frequent match in this preparation is preselected; ties use Spotify's first result. Check the versions: the original studio version is not guaranteed. Uncheck tracks to exclude them. Covers will be placed at the end.";
+      clearSource();
+      updateSourceButton();
     }
 
     async function findArtists() {
@@ -848,6 +998,7 @@
       $("#concert-count-status").textContent = invalid ? "Choose a whole number of concerts between 1 and 25." : "";
       updateSourceButton();
     });
+    $("#playlist-mode").addEventListener("change", updateModePresentation);
     $("#load-source").addEventListener("click", () => {
       const concertCount = selectedConcertCount();
       if (concertCount === null) {
@@ -858,6 +1009,7 @@
         artistMbid: state.selectedArtist.mbid,
         artistName: state.selectedArtist.name,
         concertCount,
+        mode: state.mode,
       });
     });
 
@@ -869,6 +1021,10 @@
     $("#continue-to-preview").addEventListener("click", () => { renderPreview(); showStep("preview"); });
     $("#continue-to-confirm").addEventListener("click", () => { renderConfirmation(); showStep("confirm"); });
     $("#include-date").addEventListener("change", renderConfirmation);
+    $("#playlist-name").addEventListener("input", () => {
+      state.playlistName = $("#playlist-name").value;
+      renderConfirmation();
+    });
     $("#restart-preparation").addEventListener("click", restartPreparation);
     $("#save-playlist").addEventListener("click", savePlaylist);
     document.querySelectorAll("[data-back]").forEach((button) => {
