@@ -148,10 +148,176 @@ For canvas details, see the
 For marketplace publishing details, see the
 [GitHub plugin marketplace documentation](https://docs.github.com/en/copilot/how-tos/copilot-on-github/customize-copilot/create-and-share-plugin-marketplaces).
 
-## Development
+## Web app on Azure
 
-To run the local tests from the repository root, install Node.js and run:
+The same interface can also run as a standalone web app on an Azure HTTPS URL,
+with no Copilot App or local service. It reuses the canvas UI (`app.html`),
+the setlist.fm logic and the shared API core (`concert-core.mjs`); the web host
+lives in `web/` and is deployed to
+[Azure Container Apps express](https://learn.microsoft.com/azure/container-apps/express-overview)
+with the Azure Developer CLI (`azd`) and Bicep (`infra/`).
+
+On the web, each person signs in with their own Spotify account **before**
+searching setlist.fm, and playlists are created in that account. Track titles
+and setlist details are never logged by the app.
+
+### Prerequisites
+
+- An Azure subscription and an Azure account backed by Microsoft Entra ID
+  (required by Container Apps express).
+- [Azure CLI](https://learn.microsoft.com/cli/azure/install-azure-cli) with the
+  `containerapp` extension 1.3.0b4 or later:
+  `az extension add -n containerapp --upgrade --allow-preview true`.
+- [Azure Developer CLI](https://learn.microsoft.com/azure/developer/azure-developer-cli/install-azd)
+  1.35 or later (tested with 1.40.2). Docker is optional: the image is built remotely in Azure
+  Container Registry.
+- The setlist.fm API key and Spotify application described above. The
+  setlist.fm key is for non-commercial use; every web user shares it.
+
+### Spotify limits
+
+The web app uses the same Spotify application as the canvas. In development
+mode (Personal tier), the **owner must keep Premium** and **at most five
+Spotify accounts** can sign in; add each one under **Settings > Users
+Management**. Other accounts see "This Spotify account is not authorized for
+this app." Opening the app to everyone requires Spotify's Business tier; see
+issue [#6](https://github.com/bmoussaud/github-copilot-concert-plugin/issues/6).
+Spotify sign-ins expire six months after authorization; users are then asked
+to sign in again.
+
+### Deploy
+
+From the repository root:
 
 ```powershell
-node --test tests\concert-playlist.test.mjs
+azd auth login
+azd env new concert-web            # keep this name stable: it fixes the URL
+azd env set AZURE_LOCATION francecentral
+azd env set SETLISTFM_API_KEY "<your setlist.fm key>"
+azd env set SPOTIFY_CLIENT_ID "<your Spotify Client ID>"
+azd env set SESSION_SECRET ([Convert]::ToBase64String([Security.Cryptography.RandomNumberGenerator]::GetBytes(32)))
+azd up
 ```
+
+On macOS or Linux, generate the session secret with `openssl rand -base64 32`.
+Never generate it with `Get-Random`. The values are stored only in the local
+`.azure/` folder, which is ignored by git, and become Container Apps secrets.
+
+`azd up` creates the resource group `rg-<environment>`, an Azure Container
+Registry (Basic, admin user disabled), a Container Apps express environment and
+the `web` container app, then builds the image in the registry and deploys it.
+It prints `WEB_URL` and `SPOTIFY_REDIRECT_URI`.
+
+Container Apps express pulls private images only with a user name and password,
+not with a managed identity. Before provisioning, the `preprovision` hook
+(`infra/hooks/ensure-pull-token.ps1` or `.sh`) therefore creates the registry,
+an ACR token named `web-pull` that can only read the app repository, and a
+password valid for one year, stored as `ACR_PULL_PASSWORD` in the azd
+environment and as a Container Apps secret. It also copies a placeholder image
+into that repository so the app uses the registry from its first revision.
+
+Then:
+
+1. Check that the URL is the real app address:
+   `az containerapp show -g rg-<environment> -n <SERVICE_WEB_NAME> --query properties.configuration.ingress.fqdn -o tsv`
+   must match `WEB_URL` (read the values with `azd env get-values`).
+2. In the Spotify dashboard, add `SPOTIFY_REDIRECT_URI`
+   (`https://<fqdn>/auth/callback`) **next to** the existing
+   `http://127.0.0.1:43821/callback` URI, and save.
+3. Open `WEB_URL`, sign in with an allowlisted account and prepare a playlist.
+
+Register the redirect URI only after the final deployment, and do not recreate
+the environment afterwards: each new Container Apps express environment gets a
+random domain, so `azd down` followed by `azd up` changes the URL, and Spotify
+sign-in fails until the new redirect URI is registered. `azd provision` and
+`azd deploy` keep the URL. Container Apps express does not support custom
+domains.
+
+### Configuration and operations
+
+| Setting | Where | Purpose |
+| --- | --- | --- |
+| `SETLISTFM_API_KEY` | secret | setlist.fm key, used only by the server |
+| `SESSION_SECRET` | secret | Encrypts session cookies (32+ random bytes) |
+| `SPOTIFY_CLIENT_ID` | env | Spotify application (PKCE, no Client Secret) |
+| `PUBLIC_BASE_URL` | env, set by Bicep | Public origin; the redirect URI is `<origin>/auth/callback` |
+| `SETLIST_DAILY_BUDGET` | azd env (default 650) | setlist.fm requests per replica per day |
+| `SETLIST_SESSION_HOURLY` / `SETLIST_SESSION_DAILY` / `SETLIST_IP_DAILY` | azd env (60 / 200 / 300) | setlist.fm requests per session and per client IP |
+| `SPOTIFY_SEARCH_PER_MINUTE` | azd env (60) | Spotify searches per session |
+
+- **Sessions** are encrypted, `HttpOnly`, `Secure` cookies; nothing is stored
+  on the server, so scale to zero and restarts keep users signed in. A session
+  ends after 7 days without use. Sign out deletes the cookie in that browser,
+  but a copied cookie stays valid until it expires: the only way to revoke all
+  sessions earlier is to rotate `SESSION_SECRET`.
+- **Rotate a secret:** `azd env set SESSION_SECRET (...)` or
+  `azd env set SETLISTFM_API_KEY ...`, then `azd provision`. Rotating
+  `SESSION_SECRET` signs everyone out.
+- **Rotate the registry password** (it expires after one year):
+  `azd env set ACR_PULL_PASSWORD ""`, then `azd provision`; the hook creates a
+  new password.
+- **Limits:** limits are kept in memory per replica (at most 2). The defaults
+  keep two replicas below the roughly 1,440 requests per day of a standard
+  setlist.fm key. Requests over a limit get HTTP 429 with `Retry-After`. To
+  change a limit, run for example `azd env set SETLIST_SESSION_HOURLY 120`,
+  then `azd provision`.
+- **Logs:** each request logs only its route, status and duration. Titles,
+  artists, playlist names, tokens, cookies and query strings are never logged.
+  Stream logs with
+  `az containerapp logs show -g rg-<environment> -n <SERVICE_WEB_NAME> --follow`.
+  No Log Analytics workspace is created by default.
+- **Update:** `azd deploy` builds and rolls out a new image. Express keeps a
+  single revision, so there is no traffic split.
+- **Roll back:** list the images with
+  `az acr repository show-tags -n <AZURE_CONTAINER_REGISTRY_NAME> --repository <repository>`,
+  then `az containerapp update -g rg-<environment> -n <SERVICE_WEB_NAME> --image <registry>/<repository>:<previous-tag>`.
+- **Costs:** the app scales to zero (0.25 vCPU, 0.5 GiB, at most 2 replicas)
+  and is billed by consumption, with the Container Apps monthly free grant.
+  Azure Container Registry Basic has a fixed daily charge. See
+  [Container Apps pricing](https://azure.microsoft.com/pricing/details/container-apps/)
+  and [Container Registry pricing](https://azure.microsoft.com/pricing/details/container-registry/).
+- **Tear down:** `azd down --purge` deletes the resource group and everything
+  in it. Remove the HTTPS redirect URI from the Spotify app afterwards. Before
+  running `azd up` again in the same environment, reset the values that
+  pointed to the deleted resources:
+  `azd env set AZURE_LOCATION francecentral`, `azd env set ACR_PULL_PASSWORD ""`
+  and `azd env set SERVICE_WEB_IMAGE_NAME ""`.
+
+### Troubleshooting the web app
+
+- **"Spotify sign-in is not configured":** `SPOTIFY_CLIENT_ID` is empty; set it
+  and run `azd provision`.
+- **Spotify reports an invalid redirect URI:** the registered URI must equal
+  `SPOTIFY_REDIRECT_URI` exactly.
+- **"Not authorized for this app":** add the account to Users Management.
+- **Deployment fails with "Authentication failed when pulling container
+  image":** the registry password is missing or expired; reset it with
+  `azd env set ACR_PULL_PASSWORD ""` and run `azd up`.
+- **"Too many setlist.fm requests":** wait for the time given by `Retry-After`
+  or raise the limits if the setlist.fm quota allows it.
+
+### Run the web app locally
+
+```powershell
+$env:SETLISTFM_API_KEY = "<key>"
+$env:SPOTIFY_CLIENT_ID = "<client id>"
+$env:SESSION_SECRET = [Convert]::ToBase64String([Security.Cryptography.RandomNumberGenerator]::GetBytes(32))
+$env:PUBLIC_BASE_URL = "http://127.0.0.1:8080"
+node web/server.mjs
+```
+
+`PUBLIC_BASE_URL` must be `https://` except for `localhost` or `127.0.0.1`.
+To sign in locally, open `http://127.0.0.1:8080` and add
+`http://127.0.0.1:8080/auth/callback` to the Spotify app's redirect URIs
+(Spotify accepts HTTP only for loopback addresses, not `localhost`).
+
+## Development
+
+To run the local tests from the repository root, install Node.js 22 and run:
+
+```powershell
+node --test "tests/*.test.mjs"
+```
+
+The tests cover the canvas, the shared core and the web server. GitHub Actions
+runs them, and builds the container image, on every push and pull request.

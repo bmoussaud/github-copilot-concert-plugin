@@ -1,0 +1,23 @@
+# yaml-language-server: $schema=https://raw.githubusercontent.com/Azure/azure-dev/main/schemas/v1.0/azure.yaml.json
+name: concert-playlist-web
+metadata:
+  template: concert-playlist-web
+services:
+  web:
+    project: .
+    language: docker
+    host: containerapp
+    docker:
+      path: ./Dockerfile
+      context: .
+      remoteBuild: true
+hooks:
+  # Creates the registry pull token before the main deployment: Express needs the
+  # registry credentials on the app before it can pull a private image.
+  preprovision:
+    windows:
+      shell: pwsh
+      run: ./infra/hooks/ensure-pull-token.ps1
+    posix:
+      shell: sh
+      run: ./infra/hooks/ensure-pull-token.sh

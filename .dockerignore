@@ -1,0 +1,9 @@
+.git
+.github
+.azure
+.copilot-tracking
+.env*
+tests
+prototypes
+infra
+*.md

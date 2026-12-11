@@ -1,0 +1,18 @@
+{
+  "$schema": "https://schema.management.azure.com/schemas/2019-04-01/deploymentParameters.json#",
+  "contentVersion": "1.0.0.0",
+  "parameters": {
+    "environmentName": { "value": "${AZURE_ENV_NAME}" },
+    "location": { "value": "${AZURE_LOCATION=francecentral}" },
+    "setlistApiKey": { "value": "${SETLISTFM_API_KEY}" },
+    "sessionSecret": { "value": "${SESSION_SECRET}" },
+    "spotifyClientId": { "value": "${SPOTIFY_CLIENT_ID}" },
+    "setlistDailyBudget": { "value": "${SETLIST_DAILY_BUDGET=650}" },
+    "setlistSessionHourly": { "value": "${SETLIST_SESSION_HOURLY=60}" },
+    "setlistSessionDaily": { "value": "${SETLIST_SESSION_DAILY=200}" },
+    "setlistIpDaily": { "value": "${SETLIST_IP_DAILY=300}" },
+    "spotifySearchPerMinute": { "value": "${SPOTIFY_SEARCH_PER_MINUTE=60}" },
+    "webImageName": { "value": "${SERVICE_WEB_IMAGE_NAME}" },
+    "acrPullPassword": { "value": "${ACR_PULL_PASSWORD}" }
+  }
+}
